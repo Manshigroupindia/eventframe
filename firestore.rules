@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Only authenticated studio administrators can access private collections.
+    // Tighten with custom claims (request.auth.token.admin == true) in production.
+    function isAdmin() {
+      return request.auth != null;
+    }
+
+    // Events: public visitors can read ONLY published events.
+    match /events/{eventId} {
+      allow read: if isAdmin() || resource.data.status == 'published';
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Registrations: public visitors can create a registration with explicit consent,
+    // but can never list or read other attendees' private PII. Only admin can read/manage.
+    match /registrations/{registrationId} {
+      allow create: if request.resource.data.keys().hasAll([
+          'fullName',
+          'mobile',
+          'email',
+          'eventId',
+          'consent',
+          'createdAt'
+        ])
+        && request.resource.data.fullName is string
+        && request.resource.data.fullName.size() >= 2
+        && request.resource.data.email is string
+        && request.resource.data.mobile is string
+        && request.resource.data.eventId is string
+        && request.resource.data.consent == true;
+      allow read, update, delete: if isAdmin();
+    }
+
+    // Photos: admin & backend Cloud Functions only.
+    match /photos/{photoId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Face Descriptors: NEVER publicly readable! Admin & server-side Cloud Functions only.
+    match /photoDescriptors/{descriptorId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Match Results: written by backend Cloud Functions (or admin); never listable publicly.
+    match /matchResults/{resultId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Download Logs: server-side Cloud Function / admin audit only.
+    match /downloadLogs/{logId} {
+      allow read, write: if isAdmin();
+    }
+
+    // General Website Settings: admin only.
+    match /settings/{settingId} {
+      allow read, write: if isAdmin();
+    }
+  }
+}

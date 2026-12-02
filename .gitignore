@@ -1,0 +1,21 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Dev-only local descriptor/matching cache
+.dev-cache/
+
+# Environment Secrets
+.env
+.env.local
+.env.development.local
+.env.*.local
+
+# Logs & Editor Files
+logs/
+*.log
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
