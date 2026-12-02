@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -21,6 +21,32 @@ import {
 import { prepareImageForUploadAndIndexing } from '../../services/imageProcessingService';
 import { devMatchLog } from '../../services/matchingService';
 
+type CameraState = 'requesting' | 'live' | 'error';
+
+const mapCameraError = (err: unknown): string => {
+  if (err instanceof DOMException) {
+    switch (err.name) {
+      case 'NotAllowedError':
+      case 'PermissionDeniedError':
+        return 'Camera access was denied. Allow camera permission in your browser site settings, then click Retry Camera.';
+      case 'NotFoundError':
+      case 'DevicesNotFoundError':
+        return 'No camera device was detected on this device. You can still upload a selfie photo below.';
+      case 'NotReadableError':
+      case 'TrackStartError':
+        return 'Your camera is currently in use by another application or tab. Close it and click Retry Camera.';
+      case 'OverconstrainedError':
+      case 'ConstraintNotSatisfiedError':
+        return 'Your camera could not match the requested video constraints. Click Retry Camera or upload a selfie.';
+      case 'SecurityError':
+        return 'Camera access is blocked by browser security policy. Ensure the site is served over HTTPS.';
+      default:
+        return err.message || 'Unable to initialize camera preview.';
+    }
+  }
+  return err instanceof Error ? err.message : 'Unable to start camera preview.';
+};
+
 export const FaceScanPage: React.FC = () => {
   const { eventId } = useParams<{ eventId: string }>();
   const navigate = useNavigate();
@@ -31,10 +57,13 @@ export const FaceScanPage: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const cameraRequestIdRef = useRef<number>(0);
 
-  const [cameraState, setCameraState] = useState<'requesting' | 'live' | 'fallback'>(
-    'requesting'
-  );
+  const [cameraState, setCameraState] = useState<CameraState>('requesting');
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
+
   const [modelsReady, setModelsReady] = useState(false);
   const [modelStatusText, setModelStatusText] = useState(
     'Downloading face recognition models...'
@@ -51,42 +80,177 @@ export const FaceScanPage: React.FC = () => {
 
   const event = publicEvents.find((e) => e.id === eventId) || publicEvents[0];
 
-  const stopStream = () => {
+  const stopStream = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
-  };
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setMediaStream(null);
+  }, []);
 
-  const startCamera = async () => {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraState('fallback');
+  const startCamera = useCallback(async () => {
+    const reqId = ++cameraRequestIdRef.current;
+    stopStream();
+    setCameraError(null);
+
+    const isLocalhost =
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1';
+
+    if (!window.isSecureContext && !isLocalhost) {
+      setCameraState('error');
+      setCameraError(
+        'Camera preview requires an HTTPS connection. Please open EventFrame over HTTPS or upload a selfie photo.'
+      );
       return;
     }
 
-    try {
-      setCameraState('requesting');
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 720 }, height: { ideal: 720 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
-      setCameraState('live');
-    } catch {
-      setCameraState('fallback');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraState('error');
+      setCameraError(
+        'This browser does not support live camera access. Please upload a selfie photo instead.'
+      );
+      return;
     }
-  };
+
+    setCameraState('requesting');
+
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: 'user' },
+            width: { ideal: 720 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+      } catch (constraintErr) {
+        // Fallback if device rejects ideal facingMode/dimension constraints
+        if (
+          constraintErr instanceof DOMException &&
+          (constraintErr.name === 'OverconstrainedError' ||
+            constraintErr.name === 'ConstraintNotSatisfiedError')
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      // Discard stream if component unmounted or a newer startCamera call superseded this one
+      if (!mountedRef.current || cameraRequestIdRef.current !== reqId) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (!videoTrack || videoTrack.readyState === 'ended') {
+        stream.getTracks().forEach((track) => track.stop());
+        throw new Error(
+          'Camera stream started without an active video track. Click Retry Camera.'
+        );
+      }
+
+      streamRef.current = stream;
+      setMediaStream(stream);
+    } catch (err) {
+      if (!mountedRef.current || cameraRequestIdRef.current !== reqId) return;
+      setCameraState('error');
+      setCameraError(mapCameraError(err));
+    }
+  }, [stopStream]);
+
+  // Attach MediaStream to mounted <video> element, wait for metadata, and await play()
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!mediaStream || !video || capturedPreviewUrl) return;
+
+    let cancelled = false;
+
+    const attachAndPlay = async () => {
+      try {
+        if (video.srcObject !== mediaStream) {
+          video.srcObject = mediaStream;
+        }
+
+        if (video.readyState < 1) {
+          await new Promise<void>((resolve, reject) => {
+            const timeoutId = setTimeout(() => {
+              cleanup();
+              reject(new Error('Camera video metadata timed out. Click Retry Camera.'));
+            }, 6000);
+
+            const onLoaded = () => {
+              cleanup();
+              resolve();
+            };
+            const onError = () => {
+              cleanup();
+              reject(new Error('Failed to load live camera video stream.'));
+            };
+            const cleanup = () => {
+              clearTimeout(timeoutId);
+              video.removeEventListener('loadedmetadata', onLoaded);
+              video.removeEventListener('error', onError);
+            };
+
+            video.addEventListener('loadedmetadata', onLoaded);
+            video.addEventListener('error', onError);
+          });
+        }
+
+        if (cancelled) return;
+        await video.play();
+
+        if (cancelled) return;
+        if (video.videoWidth === 0 || video.videoHeight === 0) {
+          throw new Error(
+            'Camera connected but no video frames were received. Click Retry Camera.'
+          );
+        }
+
+        setCameraState('live');
+        setCameraError(null);
+      } catch (err) {
+        if (cancelled) return;
+        stopStream();
+        setCameraState('error');
+        setCameraError(
+          err instanceof Error
+            ? err.message
+            : 'Camera playback failed. Click Retry Camera or upload a selfie.'
+        );
+      }
+    };
+
+    attachAndPlay();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaStream, capturedPreviewUrl, stopStream]);
 
   useEffect(() => {
-    ensureFaceModelsLoaded((stage) => setModelStatusText(stage))
+    mountedRef.current = true;
+
+    ensureFaceModelsLoaded((stage) => {
+      if (mountedRef.current) setModelStatusText(stage);
+    })
       .then(() => {
+        if (!mountedRef.current) return;
         setModelsReady(true);
         setModelError(null);
       })
       .catch((err) => {
+        if (!mountedRef.current) return;
         setModelsReady(false);
         setModelError(
           err instanceof Error
@@ -96,10 +260,13 @@ export const FaceScanPage: React.FC = () => {
       });
 
     startCamera();
+
     return () => {
+      mountedRef.current = false;
+      cameraRequestIdRef.current++;
       stopStream();
     };
-  }, []);
+  }, [startCamera, stopStream]);
 
   const analyzeSelfieSource = async (previewUrl: string, source: File | string) => {
     setCapturedPreviewUrl(previewUrl);
@@ -139,11 +306,16 @@ export const FaceScanPage: React.FC = () => {
   };
 
   const handleCaptureFromCamera = async () => {
-    if (cameraState === 'live' && videoRef.current && canvasRef.current) {
+    if (
+      cameraState === 'live' &&
+      videoRef.current &&
+      canvasRef.current &&
+      videoRef.current.videoWidth > 0
+    ) {
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 640;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -154,7 +326,7 @@ export const FaceScanPage: React.FC = () => {
       }
     }
 
-    // If no live webcam is attached, prompt file upload
+    // If camera is not live, prompt file upload
     uploadInputRef.current?.click();
   };
 
@@ -188,7 +360,8 @@ export const FaceScanPage: React.FC = () => {
   };
 
   const handleContinue = async () => {
-    if (!verifiedDescriptor || !capturedSource || !capturedPreviewUrl || continuing) return;
+    if (!verifiedDescriptor || !capturedSource || !capturedPreviewUrl || continuing)
+      return;
     setContinuing(true);
     try {
       await attachSelfieDescriptor({
@@ -268,38 +441,48 @@ export const FaceScanPage: React.FC = () => {
                     alt="Captured attendee selfie"
                     className="h-full w-full object-cover"
                   />
-                ) : cameraState === 'live' ? (
-                  <video
-                    ref={videoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="h-full w-full object-cover scale-x-[-1]"
-                  />
                 ) : (
-                  <div className="relative h-full w-full flex flex-col items-center justify-center p-6 text-center text-white">
-                    <div className="flex h-14 w-14 items-center justify-center rounded-full bg-white/15 backdrop-blur-sm mb-3">
-                      {cameraState === 'requesting' ? (
-                        <Camera className="h-6 w-6 text-amberwarm-400 animate-pulse" />
-                      ) : (
-                        <VideoOff className="h-6 w-6 text-amberwarm-400" />
-                      )}
-                    </div>
-                    <p className="text-xs font-semibold">
-                      {cameraState === 'requesting'
-                        ? 'Requesting Camera Access...'
-                        : 'Camera Not Detected'}
-                    </p>
-                    <p className="mt-1 text-[11px] text-slate-300 max-w-[205px]">
-                      {cameraState === 'requesting'
-                        ? 'Allow webcam access or upload a clear selfie photo below.'
-                        : 'No webcam found. Use "Upload Selfie Photo" below to test with a real portrait.'}
-                    </p>
-                  </div>
+                  <>
+                    {/* Always keep <video> mounted when capturing so srcObject attaches reliably */}
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className={`h-full w-full object-cover scale-x-[-1] transition-opacity duration-200 ${
+                        cameraState === 'live'
+                          ? 'opacity-100 z-10'
+                          : 'opacity-0 pointer-events-none'
+                      }`}
+                    />
+
+                    {/* Overlay shown ONLY when camera is not actively rendering live frames */}
+                    {cameraState !== 'live' && (
+                      <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center text-white bg-navy-950">
+                        <div className="flex h-14 w-14 items-center justify-center rounded-full bg-white/15 backdrop-blur-sm mb-3">
+                          {cameraState === 'requesting' ? (
+                            <Camera className="h-6 w-6 text-amberwarm-400 animate-pulse" />
+                          ) : (
+                            <VideoOff className="h-6 w-6 text-amberwarm-400" />
+                          )}
+                        </div>
+                        <p className="text-xs font-semibold">
+                          {cameraState === 'requesting'
+                            ? 'Requesting Camera Access...'
+                            : 'Camera Preview Unavailable'}
+                        </p>
+                        <p className="mt-1 text-[11px] text-slate-300 max-w-[215px]">
+                          {cameraState === 'requesting'
+                            ? 'Allow webcam access in your browser or upload a selfie photo below.'
+                            : 'Click Retry Camera below or use Upload Selfie Photo.'}
+                        </p>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div
-                  className={`pointer-events-none absolute inset-4 rounded-full border-2 border-dashed transition-colors ${
+                  className={`pointer-events-none absolute inset-4 z-30 rounded-full border-2 border-dashed transition-colors ${
                     verifiedDescriptor
                       ? 'border-emerald-400'
                       : analysisError
@@ -309,14 +492,14 @@ export const FaceScanPage: React.FC = () => {
                 />
 
                 {analyzing && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center bg-navy-950/65 text-white backdrop-blur-xs">
+                  <div className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-navy-950/65 text-white backdrop-blur-xs">
                     <Loader2 className="h-8 w-8 animate-spin text-amberwarm-400" />
                     <p className="mt-2 text-xs font-semibold">Detecting face...</p>
                   </div>
                 )}
 
                 {verifiedDescriptor && !analyzing && (
-                  <div className="absolute bottom-4 inline-flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white shadow">
+                  <div className="absolute bottom-4 z-40 inline-flex items-center gap-1 rounded-full bg-emerald-600 px-3 py-1 text-[11px] font-bold text-white shadow">
                     <CheckCircle2 className="h-3.5 w-3.5" />
                     Face Verified (
                     {verifiedConfidence ? `${Math.round(verifiedConfidence * 100)}%` : 'OK'})
@@ -333,8 +516,15 @@ export const FaceScanPage: React.FC = () => {
                 className="hidden"
               />
 
+              {cameraError && !capturedPreviewUrl && (
+                <div className="mt-5 w-full flex items-start gap-2 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-950">
+                  <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>{cameraError}</span>
+                </div>
+              )}
+
               {analysisError && (
-                <div className="mt-5 w-full flex items-start gap-2 rounded-2xl border border-crimson-600/30 bg-rose-50 px-4 py-3 text-xs font-medium text-crimson-700">
+                <div className="mt-4 w-full flex items-start gap-2 rounded-2xl border border-crimson-600/30 bg-rose-50 px-4 py-3 text-xs font-medium text-crimson-700">
                   <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
                   <span>{analysisError}</span>
                 </div>
@@ -343,7 +533,7 @@ export const FaceScanPage: React.FC = () => {
               <div className="mt-7 flex flex-wrap items-center justify-center gap-3 w-full">
                 {!capturedPreviewUrl ? (
                   <>
-                    {cameraState === 'live' && (
+                    {cameraState === 'live' ? (
                       <button
                         type="button"
                         disabled={!modelsReady || analyzing}
@@ -352,6 +542,20 @@ export const FaceScanPage: React.FC = () => {
                       >
                         <Camera className="h-4 w-4" />
                         Capture Selfie
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={cameraState === 'requesting'}
+                        onClick={startCamera}
+                        className="inline-flex items-center gap-2 rounded-full border border-navy-900 bg-white px-5 py-3 text-sm font-semibold text-navy-900 hover:bg-ivory-100 transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-4 w-4 ${
+                            cameraState === 'requesting' ? 'animate-spin' : ''
+                          }`}
+                        />
+                        Retry Camera
                       </button>
                     )}
 
@@ -373,7 +577,7 @@ export const FaceScanPage: React.FC = () => {
                   <>
                     <button
                       type="button"
-                      disabled={analyzing}
+                      disabled={analyzing || continuing}
                       onClick={handleRetake}
                       className="inline-flex items-center gap-2 rounded-full border border-ivory-400 bg-white px-5 py-3 text-sm font-semibold text-navy-900 hover:bg-ivory-100 transition-colors disabled:opacity-50"
                     >
