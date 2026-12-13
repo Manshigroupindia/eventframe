@@ -19,3 +19,7 @@ logs/
 .DS_Store
 .vscode/*
 !.vscode/extensions.json
+
+hosting-backend/*.json
+hosting-backend.zip
+
