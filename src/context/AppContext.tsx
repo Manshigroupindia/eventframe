@@ -62,6 +62,12 @@ import {
   searchMatchingPhotosForAttendee,
 } from '../services/matchingService';
 import {
+  BackfillWatermarksResponse,
+  applyWatermarkViaBackend,
+  backfillWatermarksViaBackend,
+  isWatermarkBackendConfigured,
+} from '../services/watermarkService';
+import {
   AdminSettings,
   AttendeeRegistration,
   DownloadLog,
@@ -160,6 +166,12 @@ interface AppContextValue {
     onQueueChange: (items: UploadQueueItem[]) => void
   ) => Promise<{ uploaded: EventPhoto[]; failedFiles: File[] }>;
   processOrRetryEventPhoto: (photo: EventPhoto) => Promise<EventPhoto>;
+  applyOrRetryPhotoWatermark: (photo: EventPhoto, force?: boolean) => Promise<EventPhoto>;
+  backfillExistingPhotoWatermarks: (options?: {
+    eventId?: string;
+    batchSize?: number;
+    onBatchProgress?: (summary: BackfillWatermarksResponse) => void;
+  }) => Promise<{ processedCount: number; completedCount: number; failedCount: number }>;
   deleteEventPhoto: (photo: EventPhoto) => Promise<void>;
   // Attendee deletion & settings
   deleteAttendeeData: (registrationId: string) => Promise<void>;
@@ -831,22 +843,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         onQueueChange([...queue]);
 
-        // Step 4: Generate face descriptors from converted JPEG (never raw HEIC)
-        const indexedPhoto = await indexSinglePhotoInternal(
+        // Step 4: Generate face descriptors from original/converted JPEG (never watermarked!)
+        let indexedPhoto = await indexSinglePhotoInternal(
           createdPhoto,
           prepared.uploadFile
         );
+
+        // Step 5: Generate watermarked delivery & download version before completing upload
+        if (isWatermarkBackendConfigured()) {
+          queue[i] = {
+            ...queue[i],
+            status: 'watermarking',
+            progress: 94,
+            statusNote: 'Embedding Deven Jha Productions watermark...',
+          };
+          onQueueChange([...queue]);
+
+          try {
+            const adminToken = await adminUser.getIdToken();
+            const wmResult = await applyWatermarkViaBackend(indexedPhoto.id, adminToken);
+            indexedPhoto = {
+              ...indexedPhoto,
+              watermarkStatus: wmResult.watermarkStatus,
+              watermarkedUrl: wmResult.watermarkedUrl,
+              watermarkedThumbnailUrl: wmResult.watermarkedThumbnailUrl,
+              watermarkVersion: wmResult.watermarkVersion,
+              watermarkError: undefined,
+            };
+          } catch (wmErr) {
+            const wmMessage =
+              wmErr instanceof Error ? wmErr.message : 'Watermark derivation failed.';
+            indexedPhoto = {
+              ...indexedPhoto,
+              watermarkStatus: 'failed',
+              watermarkError: wmMessage,
+            };
+          }
+        }
+
         processedPhotos.push(indexedPhoto);
 
         if (indexedPhoto.processingStatus === 'completed') {
+          const watermarkNote =
+            indexedPhoto.watermarkStatus === 'completed'
+              ? 'Watermarked & indexed'
+              : indexedPhoto.watermarkStatus === 'failed'
+                ? 'Indexed (watermark retry needed)'
+                : prepared.wasConvertedFromHeic
+                  ? 'Converted from HEIC & indexed'
+                  : 'Uploaded & indexed';
           queue[i] = {
             ...queue[i],
             status: 'success',
             progress: 100,
             facesDetected: indexedPhoto.faceCount,
-            statusNote: prepared.wasConvertedFromHeic
-              ? 'Converted from HEIC & indexed'
-              : 'Uploaded & indexed',
+            watermarkStatus: indexedPhoto.watermarkStatus,
+            statusNote: watermarkNote,
           };
         } else {
           failedFiles.push(originalFile);
@@ -854,6 +906,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...queue[i],
             status: 'error',
             progress: 100,
+            watermarkStatus: indexedPhoto.watermarkStatus,
             errorMessage: indexedPhoto.processingError || 'Face indexing failed.',
           };
         }
@@ -902,6 +955,97 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : updated.processingError,
     });
     return updated;
+  };
+
+  const applyOrRetryPhotoWatermark = async (
+    photo: EventPhoto,
+    force = false
+  ): Promise<EventPhoto> => {
+    if (!adminUser) {
+      throw new Error('Admin authentication is required to apply watermarks.');
+    }
+    const idToken = await adminUser.getIdToken();
+    try {
+      const result = await applyWatermarkViaBackend(photo.id, idToken, force);
+      const updated: EventPhoto = {
+        ...photo,
+        watermarkStatus: result.watermarkStatus,
+        watermarkedUrl: result.watermarkedUrl,
+        watermarkedThumbnailUrl: result.watermarkedThumbnailUrl,
+        watermarkVersion: result.watermarkVersion,
+        watermarkError: undefined,
+      };
+      addToast({
+        type: 'success',
+        title: result.skipped ? 'Already Watermarked' : 'Watermark Applied',
+        description: result.skipped
+          ? `"${photo.fileName}" already has the current Deven Jha Productions watermark.`
+          : `Generated watermarked display & download versions for "${photo.fileName}".`,
+      });
+      await refreshAdminData();
+      return updated;
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Watermark generation failed.';
+      addToast({
+        type: 'error',
+        title: 'Watermark Failed',
+        description: message,
+      });
+      throw err;
+    }
+  };
+
+  const backfillExistingPhotoWatermarks = async (options?: {
+    eventId?: string;
+    batchSize?: number;
+    onBatchProgress?: (summary: BackfillWatermarksResponse) => void;
+  }): Promise<{ processedCount: number; completedCount: number; failedCount: number }> => {
+    if (!adminUser) {
+      throw new Error('Admin authentication is required to backfill watermarks.');
+    }
+    const idToken = await adminUser.getIdToken();
+    const batchSize = options?.batchSize ?? 8;
+
+    let totalProcessed = 0;
+    let totalCompleted = 0;
+    let totalFailed = 0;
+    let remaining = 1;
+    let iterations = 0;
+
+    while (remaining > 0 && iterations < 100) {
+      iterations += 1;
+      const summary = await backfillWatermarksViaBackend(idToken, {
+        eventId: options?.eventId,
+        batchSize,
+        includeFailed: iterations === 1,
+      });
+      totalProcessed += summary.processedCount;
+      totalCompleted += summary.completedCount;
+      totalFailed += summary.failedCount;
+      remaining = summary.remainingPendingCount;
+      options?.onBatchProgress?.(summary);
+      if (summary.processedCount === 0) break;
+    }
+
+    await refreshAdminData();
+    addToast({
+      type: totalFailed > 0 ? 'info' : 'success',
+      title:
+        totalProcessed === 0
+          ? 'All Photos Already Watermarked'
+          : 'Watermark Backfill Complete',
+      description:
+        totalProcessed === 0
+          ? 'No pending existing photos needed watermarking.'
+          : `Processed ${totalProcessed} photo(s): ${totalCompleted} watermarked, ${totalFailed} failed.`,
+    });
+
+    return {
+      processedCount: totalProcessed,
+      completedCount: totalCompleted,
+      failedCount: totalFailed,
+    };
   };
 
   const deleteEventPhoto = async (photo: EventPhoto): Promise<void> => {
@@ -991,6 +1135,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         fetchEventPhotos,
         uploadEventPhotos,
         processOrRetryEventPhoto,
+        applyOrRetryPhotoWatermark,
+        backfillExistingPhotoWatermarks,
         deleteEventPhoto,
         deleteAttendeeData,
         updateAdminSettings,

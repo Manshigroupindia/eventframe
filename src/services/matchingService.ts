@@ -110,11 +110,24 @@ export const matchDescriptorAgainstEventFaces = (
 
     const existing = groupedByPhoto.get(face.photoId);
     if (!existing) {
+      const hasServerWatermark = Boolean(
+        face.watermarkedUrl && isSafeDisplayUrl(face.watermarkedUrl)
+      );
       groupedByPhoto.set(face.photoId, {
         photoId: face.photoId,
         eventId: face.eventId,
-        imageUrl: face.imageUrl,
-        thumbnailUrl: face.thumbnailUrl || face.imageUrl,
+        imageUrl: hasServerWatermark ? face.watermarkedUrl! : face.imageUrl,
+        thumbnailUrl: hasServerWatermark
+          ? face.watermarkedThumbnailUrl || face.watermarkedUrl!
+          : face.thumbnailUrl || face.imageUrl,
+        ...(hasServerWatermark
+          ? {
+              watermarkedUrl: face.watermarkedUrl,
+              watermarkedThumbnailUrl:
+                face.watermarkedThumbnailUrl || face.watermarkedUrl,
+            }
+          : {}),
+        isWatermarked: hasServerWatermark,
         fileName: face.fileName,
         distance: Number(distance.toFixed(4)),
         confidence: distanceToConfidencePercent(distance),
@@ -159,6 +172,12 @@ const sanitizeMatchedPhotos = (
     const thumbnailUrl = isSafeDisplayUrl(item.thumbnailUrl)
       ? item.thumbnailUrl.trim()
       : imageUrl;
+    const watermarkedUrl = isSafeDisplayUrl(item.watermarkedUrl)
+      ? item.watermarkedUrl.trim()
+      : undefined;
+    const watermarkedThumbnailUrl = isSafeDisplayUrl(item.watermarkedThumbnailUrl)
+      ? item.watermarkedThumbnailUrl.trim()
+      : watermarkedUrl;
 
     if (!imageUrl) continue;
 
@@ -170,8 +189,10 @@ const sanitizeMatchedPhotos = (
     const normalized: MatchedPhotoResult = {
       photoId: item.photoId,
       eventId: expectedEventId,
-      imageUrl,
-      thumbnailUrl,
+      imageUrl: watermarkedUrl || imageUrl,
+      thumbnailUrl: watermarkedThumbnailUrl || thumbnailUrl,
+      ...(watermarkedUrl ? { watermarkedUrl, watermarkedThumbnailUrl } : {}),
+      isWatermarked: Boolean(item.isWatermarked || watermarkedUrl),
       fileName:
         typeof item.fileName === 'string' && item.fileName.trim()
           ? item.fileName.trim()

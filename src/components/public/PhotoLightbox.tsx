@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   ChevronLeft,
@@ -10,6 +10,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import { EventPhoto } from '../../types';
+import { getWatermarkedPreviewUrl } from '../../services/watermarkService';
 
 interface PhotoLightboxProps {
   photos: EventPhoto[];
@@ -32,6 +33,38 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 }) => {
   const isOpen = currentIndex !== null && photos[currentIndex] !== undefined;
   const photo = isOpen ? photos[currentIndex] : null;
+  const [fallbackPreviewUrl, setFallbackPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!photo) {
+      setFallbackPreviewUrl(null);
+      return;
+    }
+
+    const rawUrl = photo.watermarkedUrl || photo.imageUrl;
+    if (photo.watermarkedUrl || photo.watermarkStatus === 'completed') {
+      setFallbackPreviewUrl(rawUrl);
+      return;
+    }
+
+    setFallbackPreviewUrl(null);
+    void getWatermarkedPreviewUrl({
+      url: rawUrl,
+      isWatermarked: false,
+      fileName: photo.fileName,
+    })
+      .then((resolved) => {
+        if (active) setFallbackPreviewUrl(resolved);
+      })
+      .catch(() => {
+        if (active) setFallbackPreviewUrl(rawUrl);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [photo]);
 
   useEffect(() => {
     if (!isOpen || currentIndex === null) return;
@@ -115,7 +148,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
         )}
 
         <img
-          src={photo.imageUrl}
+          src={photo.watermarkedUrl || fallbackPreviewUrl || photo.imageUrl}
           alt={displayName}
           className="max-h-[75vh] max-w-full rounded-xl object-contain shadow-2xl"
         />

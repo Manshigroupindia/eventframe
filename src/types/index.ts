@@ -1,6 +1,7 @@
 export type FirestoreEventStatus = 'draft' | 'published' | 'completed';
 export type PublicEventBucket = 'current' | 'upcoming' | 'past' | 'draft';
 export type PhotoProcessingStatus = 'pending' | 'processing' | 'completed' | 'failed';
+export type WatermarkStatus = 'pending' | 'processing' | 'completed' | 'failed';
 
 export interface EventItem {
   id: string;
@@ -29,6 +30,12 @@ export interface EventPhoto {
   cloudinaryPublicId: string;
   imageUrl: string;
   thumbnailUrl: string;
+  watermarkedUrl?: string;
+  watermarkedThumbnailUrl?: string;
+  watermarkStatus?: WatermarkStatus;
+  watermarkError?: string;
+  watermarkVersion?: string;
+  watermarkedAt?: string;
   fileName: string;
   uploadedAt: string;
   processingStatus: PhotoProcessingStatus;
@@ -53,6 +60,8 @@ export interface PhotoDescriptorRecord {
   cloudinaryPublicId: string;
   imageUrl: string;
   thumbnailUrl: string;
+  watermarkedUrl?: string;
+  watermarkedThumbnailUrl?: string;
   fileName: string;
   faceIndex: number;
   descriptor: number[]; // 128-dim face-api descriptor
@@ -66,6 +75,9 @@ export interface MatchedPhotoResult {
   eventId: string;
   imageUrl: string;
   thumbnailUrl: string;
+  watermarkedUrl?: string;
+  watermarkedThumbnailUrl?: string;
+  isWatermarked?: boolean;
   fileName: string;
   distance: number; // Euclidean distance (lower = stronger match)
   confidence: number; // 0..100 normalized similarity percentage
@@ -142,10 +154,18 @@ export interface UploadQueueItem {
   fileName: string;
   sizeLabel: string;
   progress: number;
-  status: 'queued' | 'converting' | 'uploading' | 'indexing' | 'success' | 'error';
+  status:
+    | 'queued'
+    | 'converting'
+    | 'uploading'
+    | 'indexing'
+    | 'watermarking'
+    | 'success'
+    | 'error';
   statusNote?: string;
   errorMessage?: string;
   facesDetected?: number;
+  watermarkStatus?: WatermarkStatus;
   previewUrl?: string;
 }
 

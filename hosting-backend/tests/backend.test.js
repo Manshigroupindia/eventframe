@@ -23,17 +23,29 @@ const {
   inspectAdminClaimByEmail,
   ensureAdminClaimForUid,
 } = require('../src/services/adminBootstrapService');
+const {
+  buildCloudinaryWatermarkTransforms,
+  WATERMARK_ASSET_PATH,
+} = require('../src/services/watermarkService');
 const { createApp } = require('../src/app');
 
 const makeDescriptor = (fillValue = 0) => Array.from({ length: 128 }, () => fillValue);
 
 const createInMemoryDb = ({
   registrations = {},
+  photos = {},
   photoDescriptors = [],
+  settings = {},
 } = {}) => {
   const store = {
     registrations: new Map(
       Object.entries(registrations).map(([id, data]) => [id, { ...data }])
+    ),
+    photos: new Map(
+      Object.entries(photos).map(([id, data]) => [id, { ...data }])
+    ),
+    settings: new Map(
+      Object.entries(settings).map(([id, data]) => [id, { ...data }])
     ),
     photoDescriptors: photoDescriptors.map((item, idx) => ({
       id: item.id || `desc_${idx + 1}`,
@@ -66,6 +78,83 @@ const createInMemoryDb = ({
         };
       }
 
+      if (name === 'photos') {
+        const makePhotoDocWrapper = (id, data) => ({
+          id,
+          data: () => ({ ...data }),
+          ref: {
+            async update(patch) {
+              const existing = store.photos.get(id);
+              if (!existing) throw new Error(`Missing photo ${id}`);
+              store.photos.set(id, { ...existing, ...patch });
+            },
+          },
+        });
+        return {
+          doc(id) {
+            return {
+              async get() {
+                const record = store.photos.get(id);
+                return {
+                  exists: Boolean(record),
+                  id,
+                  data: () => (record ? { ...record } : undefined),
+                };
+              },
+              async update(patch) {
+                const existing = store.photos.get(id);
+                if (!existing) throw new Error(`Missing photo ${id}`);
+                store.photos.set(id, { ...existing, ...patch });
+              },
+            };
+          },
+          where(field, op, value) {
+            assert.equal(op, '==');
+            return {
+              async get() {
+                const docs = [];
+                for (const [id, data] of store.photos.entries()) {
+                  if (data[field] === value) {
+                    docs.push(makePhotoDocWrapper(id, data));
+                  }
+                }
+                return { docs };
+              },
+            };
+          },
+          async get() {
+            const docs = [];
+            for (const [id, data] of store.photos.entries()) {
+              docs.push(makePhotoDocWrapper(id, data));
+            }
+            return { docs };
+          },
+        };
+      }
+
+      if (name === 'settings') {
+        return {
+          doc(id) {
+            return {
+              async get() {
+                const record = store.settings.get(id);
+                return {
+                  exists: Boolean(record),
+                  data: () => (record ? { ...record } : undefined),
+                };
+              },
+              async set(data, options = {}) {
+                const existing = store.settings.get(id);
+                store.settings.set(
+                  id,
+                  options.merge && existing ? { ...existing, ...data } : { ...data }
+                );
+              },
+            };
+          },
+        };
+      }
+
       if (name === 'photoDescriptors') {
         return {
           where(field, op, value) {
@@ -77,6 +166,11 @@ const createInMemoryDb = ({
                   .map((doc) => ({
                     id: doc.id,
                     data: () => ({ ...doc.data }),
+                    ref: {
+                      async update(patch) {
+                        doc.data = { ...doc.data, ...patch };
+                      },
+                    },
                   }));
                 return { docs };
               },
@@ -793,6 +887,281 @@ describe('EventFrame Hosting Backend', () => {
         assert.equal(setCalls, 1);
       });
     } finally {
+      config.adminEmails = prevEmails;
+    }
+  });
+
+  it('builds aspect-locked bottom-right Cloudinary watermark transforms and bundles exact sticker.png', () => {
+    assert.equal(fs.existsSync(WATERMARK_ASSET_PATH), true);
+    const rootHash = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(path.resolve(__dirname, '../../sticker.png')))
+      .digest('hex');
+    const backendAssetHash = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(WATERMARK_ASSET_PATH))
+      .digest('hex');
+    assert.equal(backendAssetHash, rootHash);
+
+    const jpgTransforms = buildCloudinaryWatermarkTransforms({
+      watermarkPublicId: 'eventframe/branding/deven-jha-watermark',
+      preservePng: false,
+    });
+    assert.match(jpgTransforms.fullResTransform, /^a_exif\/l_eventframe:branding:deven-jha-watermark\/c_scale,fl_relative,w_0\.21\/fl_layer_apply,fl_relative,g_south_east,x_0\.015,y_0\/q_92,f_jpg$/);
+    assert.match(jpgTransforms.thumbnailTransform, /w_640,c_limit,q_auto,f_auto$/);
+
+    const pngTransforms = buildCloudinaryWatermarkTransforms({
+      watermarkPublicId: 'eventframe/branding/deven-jha-watermark',
+      preservePng: true,
+    });
+    assert.match(pngTransforms.fullResTransform, /f_png$/);
+  });
+
+  it('applies watermark to existing & new photos via Cloudinary explicit, prevents duplicate watermarking, supports retry, and preserves original imageUrl + event isolation', async () => {
+    const prevKey = config.cloudinaryApiKey;
+    const prevSecret = config.cloudinaryApiSecret;
+    const prevEmails = [...config.adminEmails];
+    config.cloudinaryApiKey = 'test_api_key';
+    config.cloudinaryApiSecret = 'test_api_secret';
+    config.adminEmails = ['eventframe@jantalive.in'];
+
+    const selfie = makeDescriptor(0);
+    const closeVec = makeDescriptor(0.01);
+
+    const { db, store } = createInMemoryDb({
+      registrations: {
+        reg_1: { eventId: 'evt_1', consent: true },
+      },
+      photos: {
+        photo_existing_1: {
+          eventId: 'evt_1',
+          cloudinaryPublicId: 'eventframe/events/evt_1/p1',
+          imageUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_1/p1.jpg',
+          thumbnailUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/w_640,c_limit,q_auto,f_auto/v1/eventframe/events/evt_1/p1.jpg',
+          fileName: 'p1.jpg',
+          processingStatus: 'completed',
+          faceCount: 1,
+        },
+        photo_existing_2_fail_once: {
+          eventId: 'evt_1',
+          cloudinaryPublicId: 'eventframe/events/evt_1/p2',
+          imageUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_1/p2.jpg',
+          thumbnailUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/w_640,c_limit,q_auto,f_auto/v1/eventframe/events/evt_1/p2.jpg',
+          fileName: 'p2.jpg',
+          processingStatus: 'completed',
+          faceCount: 0,
+        },
+        photo_other_event: {
+          eventId: 'evt_2',
+          cloudinaryPublicId: 'eventframe/events/evt_2/p3',
+          imageUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_2/p3.jpg',
+          thumbnailUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/w_640,c_limit,q_auto,f_auto/v1/eventframe/events/evt_2/p3.jpg',
+          fileName: 'p3.jpg',
+          processingStatus: 'completed',
+          faceCount: 1,
+        },
+      },
+      photoDescriptors: [
+        {
+          photoId: 'photo_existing_1',
+          eventId: 'evt_1',
+          cloudinaryPublicId: 'eventframe/events/evt_1/p1',
+          imageUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_1/p1.jpg',
+          thumbnailUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/w_640,c_limit,q_auto,f_auto/v1/eventframe/events/evt_1/p1.jpg',
+          fileName: 'p1.jpg',
+          descriptor: closeVec,
+        },
+        {
+          photoId: 'photo_other_event',
+          eventId: 'evt_2',
+          cloudinaryPublicId: 'eventframe/events/evt_2/p3',
+          imageUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_2/p3.jpg',
+          thumbnailUrl: 'https://res.cloudinary.com/nsuoczn1/image/upload/w_640,c_limit,q_auto,f_auto/v1/eventframe/events/evt_2/p3.jpg',
+          fileName: 'p3.jpg',
+          descriptor: selfie,
+        },
+      ],
+    });
+
+    let explicitCalls = [];
+    let failP2Once = true;
+
+    const app = createApp({
+      getDbFn: () => db,
+      serverTimestampFn: () => 'SERVER_TS',
+      getAuthFn: () => ({
+        async verifyIdToken(token) {
+          if (token === 'admin-token') {
+            return { uid: 'uid_admin', email: 'eventframe@jantalive.in' };
+          }
+          throw new Error('Unauthorized');
+        },
+      }),
+      fetchFn: async (url, options) => {
+        if (url.endsWith('/image/upload')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                public_id: config.watermarkPublicId,
+                secure_url: `https://res.cloudinary.com/nsuoczn1/image/upload/v1/${config.watermarkPublicId}.png`,
+              };
+            },
+          };
+        }
+        if (url.endsWith('/image/explicit')) {
+          const params = Object.fromEntries(new URLSearchParams(options.body.toString()));
+          explicitCalls.push(params.public_id);
+          if (failP2Once && params.public_id.endsWith('/p2')) {
+            failP2Once = false;
+            return {
+              ok: false,
+              status: 500,
+              async json() {
+                return { error: { message: 'Temporary Cloudinary transform timeout' } };
+              },
+            };
+          }
+          const baseName = params.public_id.split('/').pop();
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                eager: [
+                  {
+                    secure_url: `https://res.cloudinary.com/nsuoczn1/image/upload/wm/${baseName}.jpg`,
+                  },
+                  {
+                    secure_url: `https://res.cloudinary.com/nsuoczn1/image/upload/wm_thumb/${baseName}.jpg`,
+                  },
+                ],
+              };
+            },
+          };
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      },
+    });
+
+    try {
+      await withServer(app, async (baseUrl) => {
+        // 1. Unauthenticated caller blocked
+        const noAuth = await fetch(`${baseUrl}/admin/watermark/apply`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ photoId: 'photo_existing_1' }),
+        });
+        assert.equal(noAuth.status, 401);
+
+        // 2. Apply watermark to photo_existing_1
+        const applyRes = await fetch(`${baseUrl}/admin/watermark/apply`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({ photoId: 'photo_existing_1' }),
+        });
+        assert.equal(applyRes.status, 200);
+        const applyBody = await applyRes.json();
+        assert.equal(applyBody.skipped, false);
+        assert.equal(
+          applyBody.watermarkedUrl,
+          'https://res.cloudinary.com/nsuoczn1/image/upload/wm/p1.jpg'
+        );
+
+        // Original imageUrl & face descriptor remain completely intact!
+        const storedP1 = store.photos.get('photo_existing_1');
+        assert.equal(
+          storedP1.imageUrl,
+          'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_1/p1.jpg'
+        );
+        assert.equal(
+          storedP1.watermarkedUrl,
+          'https://res.cloudinary.com/nsuoczn1/image/upload/wm/p1.jpg'
+        );
+        assert.deepEqual(store.photoDescriptors[0].data.descriptor, closeVec);
+
+        // 3. Calling apply again on already-watermarked photo must skip (no duplicate watermarking!)
+        const countBeforeDuplicate = explicitCalls.length;
+        const dupRes = await fetch(`${baseUrl}/admin/watermark/apply`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({ photoId: 'photo_existing_1' }),
+        });
+        assert.equal(dupRes.status, 200);
+        const dupBody = await dupRes.json();
+        assert.equal(dupBody.skipped, true);
+        assert.equal(explicitCalls.length, countBeforeDuplicate);
+
+        // 4. Batch backfill scoped to evt_1: skips p1, fails p2 on first attempt and marks 'failed'
+        const backfill1 = await fetch(`${baseUrl}/admin/watermark/backfill`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({ eventId: 'evt_1', batchSize: 10 }),
+        });
+        assert.equal(backfill1.status, 200);
+        const bfBody1 = await backfill1.json();
+        assert.equal(bfBody1.skippedAlreadyWatermarked, 1);
+        assert.equal(bfBody1.failedCount, 1);
+        assert.equal(store.photos.get('photo_existing_2_fail_once').watermarkStatus, 'failed');
+        // evt_2 photo remains untouched during evt_1 backfill
+        assert.equal(store.photos.get('photo_other_event').watermarkStatus, undefined);
+
+        // 5. Retry failed p2 succeeds cleanly on retry
+        const backfillRetry = await fetch(`${baseUrl}/admin/watermark/backfill`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({ eventId: 'evt_1', batchSize: 10, includeFailed: true }),
+        });
+        assert.equal(backfillRetry.status, 200);
+        const bfBody2 = await backfillRetry.json();
+        assert.equal(bfBody2.completedCount, 1);
+        assert.equal(bfBody2.failedCount, 0);
+        assert.equal(
+          store.photos.get('photo_existing_2_fail_once').watermarkStatus,
+          'completed'
+        );
+
+        // 6. Attendee face matching still matches against original descriptors & serves watermarked URLs strictly isolated to evt_1
+        const matchRes = await fetch(`${baseUrl}/matchAttendeePhotos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            registrationId: 'reg_1',
+            eventId: 'evt_1',
+            selfieDescriptor: selfie,
+            threshold: 0.52,
+          }),
+        });
+        assert.equal(matchRes.status, 200);
+        const matchBody = await matchRes.json();
+        assert.equal(matchBody.matches.length, 1);
+        assert.equal(matchBody.matches[0].photoId, 'photo_existing_1');
+        assert.equal(
+          matchBody.matches[0].imageUrl,
+          'https://res.cloudinary.com/nsuoczn1/image/upload/wm/p1.jpg'
+        );
+        assert.equal(
+          matchBody.matches[0].thumbnailUrl,
+          'https://res.cloudinary.com/nsuoczn1/image/upload/wm_thumb/p1.jpg'
+        );
+        assert.equal(matchBody.matches[0].isWatermarked, true);
+      });
+    } finally {
+      config.cloudinaryApiKey = prevKey;
+      config.cloudinaryApiSecret = prevSecret;
       config.adminEmails = prevEmails;
     }
   });

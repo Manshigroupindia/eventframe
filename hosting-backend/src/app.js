@@ -18,6 +18,7 @@ const {
 const { createHealthRouter } = require('./routes/healthRoutes');
 const { createMatchingRouter } = require('./routes/matchingRoutes');
 const { createCloudinaryRouter } = require('./routes/cloudinaryRoutes');
+const { createWatermarkRouter } = require('./routes/watermarkRoutes');
 const {
   MIN_BOOTSTRAP_SECRET_LENGTH,
   createAdminBootstrapRouter,
@@ -58,6 +59,7 @@ const createApp = (deps = {}) => {
   app.use(createHealthRouter({ isFirebaseReadyFn }));
   app.use(createMatchingRouter({ getDbFn, serverTimestampFn }));
   app.use(createCloudinaryRouter({ getAuthFn, fetchFn }));
+  app.use(createWatermarkRouter({ getDbFn, getAuthFn, serverTimestampFn, fetchFn }));
 
   if (
     adminBootstrapEnabled === true &&

@@ -117,6 +117,10 @@ const matchAttendeePhotosService = async ({
         eventId: cleanEventId,
         imageUrl: String(face.imageUrl || ''),
         thumbnailUrl: String(face.thumbnailUrl || face.imageUrl || ''),
+        watermarkedUrl: String(face.watermarkedUrl || ''),
+        watermarkedThumbnailUrl: String(
+          face.watermarkedThumbnailUrl || face.watermarkedUrl || ''
+        ),
         fileName: String(face.fileName || ''),
         distance: Number(distance.toFixed(4)),
         confidence,
@@ -131,8 +135,56 @@ const matchAttendeePhotosService = async ({
     }
   }
 
-  const matches = Array.from(grouped.values()).sort((a, b) => a.distance - b.distance);
-  const matchedPhotoIds = matches.map((m) => m.photoId);
+  const rawMatches = Array.from(grouped.values()).sort((a, b) => a.distance - b.distance);
+
+  // Hydrate latest watermarked delivery URLs from `photos` without leaking original URLs
+  const matches = await Promise.all(
+    rawMatches.map(async (item) => {
+      let photoData = null;
+      try {
+        const photoSnap = await firestore.collection('photos').doc(item.photoId).get();
+        if (photoSnap && photoSnap.exists) {
+          photoData = photoSnap.data() || null;
+        }
+      } catch {
+        photoData = null;
+      }
+
+      // Preserve strict event isolation if photo record exists
+      if (photoData && photoData.eventId && photoData.eventId !== cleanEventId) {
+        return null;
+      }
+
+      const watermarkedUrl = String(
+        (photoData && photoData.watermarkedUrl) || item.watermarkedUrl || ''
+      );
+      const watermarkedThumbnailUrl = String(
+        (photoData && photoData.watermarkedThumbnailUrl) ||
+          item.watermarkedThumbnailUrl ||
+          watermarkedUrl ||
+          ''
+      );
+
+      const hasServerWatermark =
+        Boolean(watermarkedUrl && watermarkedUrl.startsWith('https://')) &&
+        (!photoData || photoData.watermarkStatus === 'completed' || !photoData.watermarkStatus);
+
+      return {
+        ...item,
+        imageUrl: hasServerWatermark ? watermarkedUrl : item.imageUrl,
+        thumbnailUrl: hasServerWatermark
+          ? watermarkedThumbnailUrl || watermarkedUrl
+          : item.thumbnailUrl,
+        ...(hasServerWatermark
+          ? { watermarkedUrl, watermarkedThumbnailUrl: watermarkedThumbnailUrl || watermarkedUrl }
+          : {}),
+        isWatermarked: hasServerWatermark,
+      };
+    })
+  );
+
+  const filteredMatches = matches.filter(Boolean);
+  const matchedPhotoIds = filteredMatches.map((m) => m.photoId);
 
   const matchRef = await firestore.collection('matchResults').add({
     registrationId: cleanRegId,
@@ -140,7 +192,7 @@ const matchAttendeePhotosService = async ({
     matchedPhotoIds,
     matchCount: matchedPhotoIds.length,
     thresholdUsed: parsedThreshold,
-    bestDistance: matches[0] ? matches[0].distance : null,
+    bestDistance: filteredMatches[0] ? filteredMatches[0].distance : null,
     mode: 'server',
     createdAt: serverTimestamp(),
   });
@@ -157,7 +209,7 @@ const matchAttendeePhotosService = async ({
     });
 
   return {
-    matches,
+    matches: filteredMatches,
     thresholdUsed: parsedThreshold,
     matchResultId: matchRef.id,
   };

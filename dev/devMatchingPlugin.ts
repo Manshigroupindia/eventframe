@@ -10,6 +10,8 @@ interface DescriptorRecord {
   cloudinaryPublicId: string;
   imageUrl: string;
   thumbnailUrl: string;
+  watermarkedUrl?: string;
+  watermarkedThumbnailUrl?: string;
   fileName: string;
   faceIndex: number;
   descriptor: number[];
@@ -187,6 +189,9 @@ export const devMatchingPlugin = (): Plugin => ({
               eventId: string;
               imageUrl: string;
               thumbnailUrl: string;
+              watermarkedUrl?: string;
+              watermarkedThumbnailUrl?: string;
+              isWatermarked: boolean;
               fileName: string;
               distance: number;
               confidence: number;
@@ -202,13 +207,26 @@ export const devMatchingPlugin = (): Plugin => ({
               Math.max(0, Math.min(1, 1 - distance)) * 100
             );
             const existing = grouped.get(face.photoId);
+            const hasServerWatermark = Boolean(
+              face.watermarkedUrl && face.watermarkedUrl.startsWith('https://')
+            );
 
             if (!existing) {
               grouped.set(face.photoId, {
                 photoId: face.photoId,
                 eventId: face.eventId,
-                imageUrl: face.imageUrl,
-                thumbnailUrl: face.thumbnailUrl || face.imageUrl,
+                imageUrl: hasServerWatermark ? face.watermarkedUrl! : face.imageUrl,
+                thumbnailUrl: hasServerWatermark
+                  ? face.watermarkedThumbnailUrl || face.watermarkedUrl!
+                  : face.thumbnailUrl || face.imageUrl,
+                ...(hasServerWatermark
+                  ? {
+                      watermarkedUrl: face.watermarkedUrl,
+                      watermarkedThumbnailUrl:
+                        face.watermarkedThumbnailUrl || face.watermarkedUrl,
+                    }
+                  : {}),
+                isWatermarked: hasServerWatermark,
                 fileName: face.fileName,
                 distance: Number(distance.toFixed(4)),
                 confidence,

@@ -13,6 +13,7 @@ import {
   ScanFace,
   Calendar,
   MapPin,
+  Stamp,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
@@ -26,6 +27,7 @@ import {
   mapFirestoreError,
 } from '../../services/firestoreService';
 import { ensureFaceModelsLoaded } from '../../services/faceRecognitionService';
+import { isWatermarkBackendConfigured } from '../../services/watermarkService';
 
 export const AdminPhotosPage: React.FC = () => {
   const {
@@ -38,6 +40,8 @@ export const AdminPhotosPage: React.FC = () => {
     fetchEventPhotos,
     uploadEventPhotos,
     processOrRetryEventPhoto,
+    applyOrRetryPhotoWatermark,
+    backfillExistingPhotoWatermarks,
     deleteEventPhoto,
     addToast,
   } = useApp();
@@ -57,6 +61,9 @@ export const AdminPhotosPage: React.FC = () => {
   const [uploading, setUploading] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [retryingAll, setRetryingAll] = useState(false);
+  const [watermarkRetryingId, setWatermarkRetryingId] = useState<string | null>(null);
+  const [backfillingScope, setBackfillingScope] = useState<'event' | 'all' | null>(null);
+  const [backfillStatusText, setBackfillStatusText] = useState<string | null>(null);
   const [uploadQueue, setUploadQueue] = useState<UploadQueueItem[]>([]);
   const [failedUploadFiles, setFailedUploadFiles] = useState<File[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -153,12 +160,18 @@ export const AdminPhotosPage: React.FC = () => {
       (p) => p.processingStatus === 'pending' || p.processingStatus === 'processing'
     ).length;
     const detectedFaces = photos.reduce((acc, p) => acc + (p.faceCount || 0), 0);
+    const watermarked = photos.filter((p) => p.watermarkStatus === 'completed').length;
+    const watermarkPendingOrFailed = photos.filter(
+      (p) => p.watermarkStatus !== 'completed'
+    ).length;
     return {
       total: Math.max(totalEventCount, photos.length),
       processed,
       failed,
       pendingOrProcessing,
       detectedFaces,
+      watermarked,
+      watermarkPendingOrFailed,
     };
   }, [photos, totalEventCount]);
 
@@ -275,6 +288,51 @@ export const AdminPhotosPage: React.FC = () => {
     }
   };
 
+  const handleRetryWatermark = async (photo: EventPhoto) => {
+    setWatermarkRetryingId(photo.id);
+    try {
+      const updated = await applyOrRetryPhotoWatermark(photo, true);
+      setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    } catch {
+      // Toast already surfaced by applyOrRetryPhotoWatermark; reload list to reflect failed status
+      if (selectedEvent) await loadPhotos(selectedEvent.id);
+    } finally {
+      setWatermarkRetryingId(null);
+    }
+  };
+
+  const handleBackfillWatermarks = async (scope: 'event' | 'all') => {
+    if (backfillingScope) return;
+    setBackfillingScope(scope);
+    setBackfillStatusText('Preparing Deven Jha Productions watermark batch...');
+    try {
+      await backfillExistingPhotoWatermarks({
+        eventId: scope === 'event' ? selectedEvent?.id : undefined,
+        batchSize: 8,
+        onBatchProgress: (summary) => {
+          setBackfillStatusText(
+            `Processed batch: ${summary.completedCount} watermarked, ${summary.failedCount} failed, ${summary.remainingPendingCount} remaining...`
+          );
+        },
+      });
+      if (selectedEvent) {
+        await loadPhotos(selectedEvent.id);
+      }
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Watermark Backfill Error',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Unable to run Cloudinary watermark backfill.',
+      });
+    } finally {
+      setBackfillingScope(null);
+      setBackfillStatusText(null);
+    }
+  };
+
   const handleLoadMore = async () => {
     if (!selectedEvent || !hasMore || loadingMore) return;
     setLoadingMore(true);
@@ -362,6 +420,70 @@ export const AdminPhotosPage: React.FC = () => {
           </span>
         </div>
       )}
+
+      {/* Existing Photos Watermark Backfill Bar */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-sm">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amberwarm-400/20 text-navy-900">
+              <Stamp className="h-4 w-4 text-crimson-600" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-navy-900">
+                Deven Jha Productions Watermark Pipeline
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                New uploads automatically generate a separate watermarked version while keeping
+                original images untouched for face recognition. Run a safe batch job to watermark
+                previously uploaded photos.
+              </p>
+              {backfillStatusText && (
+                <p className="mt-1.5 text-xs font-semibold text-navy-900">
+                  {backfillStatusText}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {selectedEvent && (
+              <button
+                type="button"
+                disabled={Boolean(backfillingScope) || !isWatermarkBackendConfigured()}
+                onClick={() => handleBackfillWatermarks('event')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-navy-900 bg-white px-3.5 py-2 text-xs font-semibold text-navy-900 hover:bg-navy-900 hover:text-white transition-colors disabled:opacity-50"
+              >
+                {backfillingScope === 'event' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Stamp className="h-3.5 w-3.5" />
+                )}
+                Watermark Event Photos
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={Boolean(backfillingScope) || !isWatermarkBackendConfigured()}
+              onClick={() => handleBackfillWatermarks('all')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-navy-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-navy-800 transition-colors disabled:opacity-50"
+            >
+              {backfillingScope === 'all' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Stamp className="h-3.5 w-3.5 text-amberwarm-400" />
+              )}
+              Watermark All Existing Photos
+            </button>
+          </div>
+        </div>
+        {!isWatermarkBackendConfigured() && (
+          <p className="mt-2 text-[11px] text-amber-700">
+            Configure <code>VITE_MATCHING_BACKEND_URL</code> to enable server-side Cloudinary
+            watermark derivation; attendee previews and downloads still embed{' '}
+            <code>sticker.png</code> safely on the client as fallback.
+          </p>
+        )}
+      </section>
 
       {/* 1. Prominent Event Selector Card */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 shadow-sm">
@@ -653,14 +775,20 @@ export const AdminPhotosPage: React.FC = () => {
                         </p>
                         <span className="text-[11px] font-semibold text-slate-600 shrink-0">
                           {item.status === 'success'
-                            ? `Indexed (${item.facesDetected ?? 0} faces)`
+                            ? `Indexed (${item.facesDetected ?? 0} faces)${
+                                item.watermarkStatus === 'completed'
+                                  ? ' • Watermarked'
+                                  : ''
+                              }`
                             : item.status === 'converting'
                               ? item.statusNote || 'Converting HEIC...'
                               : item.status === 'indexing'
                                 ? 'Detecting faces...'
-                                : item.status === 'error'
-                                  ? 'Failed'
-                                  : `${item.progress}%`}
+                                : item.status === 'watermarking'
+                                  ? 'Applying watermark...'
+                                  : item.status === 'error'
+                                    ? 'Failed'
+                                    : `${item.progress}%`}
                         </span>
                       </div>
                       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
@@ -695,7 +823,8 @@ export const AdminPhotosPage: React.FC = () => {
                       )}
                       {(item.status === 'converting' ||
                         item.status === 'uploading' ||
-                        item.status === 'indexing') && (
+                        item.status === 'indexing' ||
+                        item.status === 'watermarking') && (
                         <Loader2 className="h-4 w-4 animate-spin text-navy-900" />
                       )}
                     </div>
@@ -780,11 +909,52 @@ export const AdminPhotosPage: React.FC = () => {
                             {photo.faceCount} face{photo.faceCount === 1 ? '' : 's'}
                           </span>
                         </div>
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold ${
+                              photo.watermarkStatus === 'completed'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : photo.watermarkStatus === 'failed'
+                                  ? 'bg-rose-50 text-crimson-700'
+                                  : 'bg-amber-50 text-amber-800'
+                            }`}
+                          >
+                            <Stamp className="h-2.5 w-2.5" />
+                            {photo.watermarkStatus === 'completed'
+                              ? 'Watermarked'
+                              : photo.watermarkStatus === 'failed'
+                                ? 'Watermark Failed'
+                                : 'Watermark Pending'}
+                          </span>
+                        </div>
+                        {photo.watermarkError && (
+                          <p className="text-[11px] text-crimson-600 line-clamp-2">
+                            {photo.watermarkError}
+                          </p>
+                        )}
                         {photo.processingError && (
                           <p className="text-[11px] text-crimson-600 line-clamp-2">
                             {photo.processingError}
                           </p>
                         )}
+                        {photo.watermarkStatus !== 'completed' &&
+                          isWatermarkBackendConfigured() && (
+                            <button
+                              type="button"
+                              disabled={watermarkRetryingId === photo.id}
+                              onClick={() => handleRetryWatermark(photo)}
+                              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-navy-900/20 bg-slate-100 py-1.5 text-[11px] font-semibold text-navy-900 hover:bg-slate-200 disabled:opacity-50"
+                            >
+                              <Stamp
+                                className={`h-3 w-3 ${
+                                  watermarkRetryingId === photo.id ? 'animate-pulse' : ''
+                                }`}
+                              />
+                              {watermarkRetryingId === photo.id
+                                ? 'Watermarking...'
+                                : 'Apply / Retry Watermark'}
+                            </button>
+                          )}
                         {(photo.processingStatus === 'failed' ||
                           photo.processingStatus === 'pending') && (
                           <button

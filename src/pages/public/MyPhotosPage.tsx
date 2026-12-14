@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   AlertTriangle,
   ImageOff,
+  Loader2,
 } from 'lucide-react';
 import { MatchSearchSummary, useApp } from '../../context/AppContext';
 import { PhotoLightbox } from '../../components/public/PhotoLightbox';
@@ -23,6 +24,13 @@ import {
   formatEventDisplayDate,
 } from '../../types';
 import { devMatchLog } from '../../services/matchingService';
+import {
+  ZipEntryInput,
+  buildZipArchiveBlob,
+  downloadBlobFile,
+  getWatermarkedPreviewUrl,
+  resolveWatermarkedDownloadBlob,
+} from '../../services/watermarkService';
 
 export const MyPhotosPage: React.FC = () => {
   const { eventId } = useParams<{ eventId: string }>();
@@ -41,6 +49,9 @@ export const MyPhotosPage: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Set<string>>(new Set());
+  const [fallbackPreviews, setFallbackPreviews] = useState<Record<string, string>>({});
+  const [downloadingMode, setDownloadingMode] = useState<string | null>(null);
+  const [downloadProgressLabel, setDownloadProgressLabel] = useState<string | null>(null);
 
   // Restore from sessionStorage if the visitor reloaded the results page directly
   const { effectiveMatches, effectiveSummary } = useMemo(() => {
@@ -79,20 +90,68 @@ export const MyPhotosPage: React.FC = () => {
     });
   }, [targetEventId, effectiveMatches.length]);
 
+  // For any legacy photo not yet backfilled server-side, composite sticker.png cleanly for preview
+  useEffect(() => {
+    let active = true;
+    const missingWatermark = effectiveMatches.filter(
+      (m) => !m.isWatermarked && !m.watermarkedUrl
+    );
+    if (missingWatermark.length === 0) return;
+
+    void Promise.all(
+      missingWatermark.map(async (item) => {
+        try {
+          const preview = await getWatermarkedPreviewUrl({
+            url: item.thumbnailUrl || item.imageUrl,
+            isWatermarked: false,
+            fileName: item.fileName,
+          });
+          return [item.photoId, preview] as const;
+        } catch {
+          return null;
+        }
+      })
+    ).then((pairs) => {
+      if (!active) return;
+      const updates: Record<string, string> = {};
+      for (const pair of pairs) {
+        if (pair) updates[pair[0]] = pair[1];
+      }
+      if (Object.keys(updates).length > 0) {
+        setFallbackPreviews((prev) => ({ ...prev, ...updates }));
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [effectiveMatches]);
+
   const lightboxPhotos: EventPhoto[] = useMemo(
     () =>
-      effectiveMatches.map((m) => ({
-        id: m.photoId,
-        eventId: m.eventId,
-        cloudinaryPublicId: m.photoId,
-        imageUrl: m.imageUrl,
-        thumbnailUrl: m.thumbnailUrl,
-        fileName: m.fileName,
-        uploadedAt: `${m.confidence}% Match (dist ${m.distance.toFixed(3)})`,
-        processingStatus: 'completed',
-        faceCount: m.matchedFacesCount,
-      })),
-    [effectiveMatches]
+      effectiveMatches.map((m) => {
+        const isAlreadyWatermarked = Boolean(m.isWatermarked || m.watermarkedUrl);
+        return {
+          id: m.photoId,
+          eventId: m.eventId,
+          cloudinaryPublicId: m.photoId,
+          imageUrl: m.watermarkedUrl || m.imageUrl,
+          thumbnailUrl:
+            m.watermarkedThumbnailUrl ||
+            fallbackPreviews[m.photoId] ||
+            m.thumbnailUrl,
+          ...(m.watermarkedUrl ? { watermarkedUrl: m.watermarkedUrl } : {}),
+          ...(m.watermarkedThumbnailUrl
+            ? { watermarkedThumbnailUrl: m.watermarkedThumbnailUrl }
+            : {}),
+          watermarkStatus: isAlreadyWatermarked ? 'completed' : 'pending',
+          fileName: m.fileName,
+          uploadedAt: `${m.confidence}% Match (dist ${m.distance.toFixed(3)})`,
+          processingStatus: 'completed',
+          faceCount: m.matchedFacesCount,
+        };
+      }),
+    [effectiveMatches, fallbackPreviews]
   );
 
   const allSelected =
@@ -121,66 +180,129 @@ export const MyPhotosPage: React.FC = () => {
     });
   };
 
-  const downloadImageUrl = async (url: string, fileName: string) => {
-    try {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error('Image download failed');
-      const blob = await response.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = blobUrl;
-      link.download = fileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(blobUrl);
-    } catch {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
+  const toDownloadInput = (photo: MatchedPhotoResult | EventPhoto) => {
+    const isWatermarked =
+      'isWatermarked' in photo
+        ? Boolean(photo.isWatermarked || photo.watermarkedUrl)
+        : Boolean(
+            photo.watermarkedUrl ||
+              ('watermarkStatus' in photo && photo.watermarkStatus === 'completed')
+          );
+
+    return {
+      imageUrl: photo.imageUrl,
+      watermarkedUrl: photo.watermarkedUrl,
+      isWatermarked,
+      fileName: photo.fileName,
+    };
   };
 
   const handleDownloadSingle = async (photo: MatchedPhotoResult | EventPhoto) => {
+    if (downloadingMode) return;
     const id = 'photoId' in photo ? photo.photoId : photo.id;
-    await downloadImageUrl(photo.imageUrl, photo.fileName);
-    await logAttendeeDownload(targetEventId, [id]);
-    addToast({
-      type: 'success',
-      title: 'Download Started',
-      description: `Downloading "${photo.fileName}" in high resolution.`,
-    });
+    setDownloadingMode(`single:${id}`);
+    setDownloadProgressLabel(`Preparing watermarked photo "${photo.fileName}"...`);
+    try {
+      const { blob, downloadFileName } = await resolveWatermarkedDownloadBlob(
+        toDownloadInput(photo)
+      );
+      downloadBlobFile(blob, downloadFileName);
+      await logAttendeeDownload(targetEventId, [id]);
+      addToast({
+        type: 'success',
+        title: 'Watermarked Photo Saved',
+        description: `Downloaded "${downloadFileName}" with Deven Jha Productions watermark.`,
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Download Failed',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Unable to download watermarked photo. Please retry.',
+      });
+    } finally {
+      setDownloadingMode(null);
+      setDownloadProgressLabel(null);
+    }
+  };
+
+  const downloadBulkItems = async (
+    items: MatchedPhotoResult[],
+    modeKey: 'selected' | 'all'
+  ) => {
+    if (items.length === 0 || downloadingMode) return;
+    setDownloadingMode(modeKey);
+    try {
+      if (items.length === 1) {
+        setDownloadProgressLabel(`Preparing watermarked photo "${items[0].fileName}"...`);
+        const { blob, downloadFileName } = await resolveWatermarkedDownloadBlob(
+          toDownloadInput(items[0])
+        );
+        downloadBlobFile(blob, downloadFileName);
+      } else {
+        const zipEntries: ZipEntryInput[] = [];
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
+          setDownloadProgressLabel(
+            `Preparing watermarked ZIP (${idx + 1}/${items.length}): ${item.fileName}...`
+          );
+          const { blob, downloadFileName } = await resolveWatermarkedDownloadBlob(
+            toDownloadInput(item)
+          );
+          const buffer = await blob.arrayBuffer();
+          zipEntries.push({
+            fileName: downloadFileName,
+            data: new Uint8Array(buffer),
+          });
+        }
+        const zipBlob = buildZipArchiveBlob(zipEntries);
+        const eventSlug = (event?.slug || targetEventId || 'eventframe')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-');
+        const zipName = `${eventSlug}-${modeKey === 'all' ? 'all-photos' : 'selected-photos'}.zip`;
+        downloadBlobFile(zipBlob, zipName);
+      }
+
+      await logAttendeeDownload(
+        targetEventId,
+        items.map((c) => c.photoId)
+      );
+      addToast({
+        type: 'success',
+        title:
+          items.length === 1
+            ? 'Watermarked Photo Downloaded'
+            : `Downloaded ${items.length} Watermarked Photos (ZIP)`,
+        description:
+          items.length === 1
+            ? 'Your watermarked photograph has been saved.'
+            : 'All photos inside the ZIP archive contain the Deven Jha Productions watermark.',
+      });
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Bulk Download Failed',
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Could not prepare watermarked download bundle.',
+      });
+    } finally {
+      setDownloadingMode(null);
+      setDownloadProgressLabel(null);
+    }
   };
 
   const handleDownloadSelected = async () => {
     if (selectedIds.length === 0) return;
     const chosen = effectiveMatches.filter((p) => selectedIds.includes(p.photoId));
-    for (const item of chosen) {
-      await downloadImageUrl(item.imageUrl, item.fileName);
-    }
-    await logAttendeeDownload(
-      targetEventId,
-      chosen.map((c) => c.photoId)
-    );
-    addToast({
-      type: 'success',
-      title: `Downloaded ${chosen.length} Selected Photo${chosen.length > 1 ? 's' : ''}`,
-      description: 'Your selected high-resolution moments have been saved.',
-    });
+    await downloadBulkItems(chosen, 'selected');
   };
 
   const handleDownloadAll = async () => {
-    if (effectiveMatches.length === 0) return;
-    for (const item of effectiveMatches) {
-      await downloadImageUrl(item.imageUrl, item.fileName);
-    }
-    await logAttendeeDownload(
-      targetEventId,
-      effectiveMatches.map((m) => m.photoId)
-    );
-    addToast({
-      type: 'success',
-      title: `Downloaded All ${effectiveMatches.length} Photos`,
-      description: `All matched photographs for ${event?.title || 'this event'} saved.`,
-    });
+    await downloadBulkItems(effectiveMatches, 'all');
   };
 
   return (
@@ -290,23 +412,38 @@ export const MyPhotosPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleDownloadSelected}
-                  disabled={selectedIds.length === 0}
+                  disabled={selectedIds.length === 0 || Boolean(downloadingMode)}
                   className="inline-flex items-center gap-2 rounded-full border border-navy-900 bg-white px-5 py-2 text-xs font-semibold text-navy-900 transition-colors hover:bg-navy-900 hover:text-white disabled:opacity-40 disabled:pointer-events-none"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  {downloadingMode === 'selected' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
                   Download Selected ({selectedIds.length})
                 </button>
 
                 <button
                   type="button"
                   onClick={handleDownloadAll}
-                  className="inline-flex items-center gap-2 rounded-full bg-crimson-600 px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-crimson-700 transition-colors"
+                  disabled={Boolean(downloadingMode)}
+                  className="inline-flex items-center gap-2 rounded-full bg-crimson-600 px-5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-crimson-700 transition-colors disabled:opacity-50"
                 >
-                  <Download className="h-3.5 w-3.5" />
+                  {downloadingMode === 'all' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
                   Download All ({effectiveMatches.length})
                 </button>
               </div>
             </div>
+          )}
+          {downloadProgressLabel && (
+            <p className="mt-3 text-xs font-semibold text-navy-900 flex items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-crimson-600" />
+              {downloadProgressLabel}
+            </p>
           )}
         </div>
 
@@ -338,7 +475,12 @@ export const MyPhotosPage: React.FC = () => {
                       </div>
                     ) : (
                       <img
-                        src={photo.thumbnailUrl || photo.imageUrl}
+                        src={
+                          photo.watermarkedThumbnailUrl ||
+                          fallbackPreviews[photo.photoId] ||
+                          photo.thumbnailUrl ||
+                          photo.imageUrl
+                        }
                         alt={displayTitle}
                         onClick={() => setLightboxIndex(index)}
                         onError={() => markImageBroken(photo.photoId)}
@@ -391,10 +533,15 @@ export const MyPhotosPage: React.FC = () => {
 
                     <button
                       type="button"
+                      disabled={Boolean(downloadingMode)}
                       onClick={() => handleDownloadSingle(photo)}
-                      className="shrink-0 inline-flex items-center gap-1 rounded-full bg-amberwarm-500 px-3.5 py-1.5 text-xs font-bold text-navy-950 hover:bg-amberwarm-400 transition-colors"
+                      className="shrink-0 inline-flex items-center gap-1 rounded-full bg-amberwarm-500 px-3.5 py-1.5 text-xs font-bold text-navy-950 hover:bg-amberwarm-400 transition-colors disabled:opacity-50"
                     >
-                      <Download className="h-3.5 w-3.5" />
+                      {downloadingMode === `single:${photo.photoId}` ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
                       Save
                     </button>
                   </div>

@@ -3,11 +3,18 @@
 const crypto = require('node:crypto');
 const config = require('../config/env');
 
+const signCloudinaryParams = (params, apiSecret) => {
+  const canonical = Object.keys(params)
+    .filter((key) => params[key] !== undefined && params[key] !== null && params[key] !== '')
+    .sort()
+    .map((key) => `${key}=${params[key]}`)
+    .join('&');
+
+  return crypto.createHash('sha1').update(`${canonical}${apiSecret}`).digest('hex');
+};
+
 const buildDestroySignature = ({ publicId, timestamp, apiSecret }) =>
-  crypto
-    .createHash('sha1')
-    .update(`public_id=${publicId}&timestamp=${timestamp}${apiSecret}`)
-    .digest('hex');
+  signCloudinaryParams({ public_id: publicId, timestamp }, apiSecret);
 
 /**
  * Deletes an image from Cloudinary using server-side signed `/image/destroy`.
@@ -78,6 +85,7 @@ const deleteCloudinaryPhotoService = async ({
 };
 
 module.exports = {
+  signCloudinaryParams,
   buildDestroySignature,
   deleteCloudinaryPhotoService,
 };

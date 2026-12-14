@@ -82,6 +82,10 @@ module.exports = {
   cloudinaryCloudName: cleanEnvString(process.env.CLOUDINARY_CLOUD_NAME) || 'nsuoczn1',
   cloudinaryApiKey: cleanEnvString(process.env.CLOUDINARY_API_KEY),
   cloudinaryApiSecret: cleanEnvString(process.env.CLOUDINARY_API_SECRET),
+  watermarkPublicId:
+    cleanEnvString(process.env.CLOUDINARY_WATERMARK_PUBLIC_ID) ||
+    'eventframe/branding/deven-jha-watermark',
+  watermarkVersion: cleanEnvString(process.env.WATERMARK_VERSION) || 'deven-jha-v1',
   defaultMatchThreshold: Number(process.env.DEFAULT_MATCH_THRESHOLD) || 0.52,
   cleanEnvString,
   resolveFilePath,

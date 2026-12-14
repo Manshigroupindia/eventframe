@@ -155,6 +155,25 @@ const mapPhotoDoc = (snap: DocumentSnapshot): EventPhoto => {
     imageUrl: String(d.imageUrl || ''),
     thumbnailUrl: String(d.thumbnailUrl || d.imageUrl || ''),
     fileName: String(d.fileName || 'photo.jpg'),
+    watermarkedUrl:
+      typeof d.watermarkedUrl === 'string' && d.watermarkedUrl
+        ? d.watermarkedUrl
+        : undefined,
+    watermarkedThumbnailUrl:
+      typeof d.watermarkedThumbnailUrl === 'string' && d.watermarkedThumbnailUrl
+        ? d.watermarkedThumbnailUrl
+        : undefined,
+    watermarkStatus:
+      (d.watermarkStatus as EventPhoto['watermarkStatus']) || 'pending',
+    watermarkError:
+      typeof d.watermarkError === 'string' && d.watermarkError
+        ? d.watermarkError
+        : undefined,
+    watermarkVersion:
+      typeof d.watermarkVersion === 'string' && d.watermarkVersion
+        ? d.watermarkVersion
+        : undefined,
+    watermarkedAt: d.watermarkedAt ? formatTimestamp(d.watermarkedAt) : undefined,
     uploadedAt: formatTimestamp(d.uploadedAt),
     processingStatus: (d.processingStatus as PhotoProcessingStatus) || 'pending',
     faceCount: typeof d.faceCount === 'number' ? d.faceCount : 0,
@@ -439,6 +458,7 @@ export interface CreatePhotoInput {
   thumbnailUrl: string;
   fileName: string;
   processingStatus?: PhotoProcessingStatus;
+  watermarkStatus?: EventPhoto['watermarkStatus'];
   faceCount?: number;
   resolution?: string;
   fileSize?: string;
@@ -454,6 +474,8 @@ export const createPhotoDoc = async (input: CreatePhotoInput): Promise<EventPhot
     fileName: input.fileName,
     uploadedAt: serverTimestamp(),
     processingStatus: input.processingStatus || 'pending',
+    watermarkStatus: input.watermarkStatus || 'pending',
+    watermarkError: '',
     faceCount: input.faceCount ?? 0,
     processingError: '',
     resolution: input.resolution || '',
@@ -499,6 +521,10 @@ export const savePhotoDescriptorsAndComplete = async (params: {
       cloudinaryPublicId: photo.cloudinaryPublicId,
       imageUrl: photo.imageUrl,
       thumbnailUrl: photo.thumbnailUrl || photo.imageUrl,
+      ...(photo.watermarkedUrl ? { watermarkedUrl: photo.watermarkedUrl } : {}),
+      ...(photo.watermarkedThumbnailUrl
+        ? { watermarkedThumbnailUrl: photo.watermarkedThumbnailUrl }
+        : {}),
       fileName: photo.fileName,
       faceIndex: idx,
       descriptor: face.descriptor,
@@ -514,6 +540,10 @@ export const savePhotoDescriptorsAndComplete = async (params: {
       cloudinaryPublicId: photo.cloudinaryPublicId,
       imageUrl: photo.imageUrl,
       thumbnailUrl: photo.thumbnailUrl || photo.imageUrl,
+      ...(photo.watermarkedUrl ? { watermarkedUrl: photo.watermarkedUrl } : {}),
+      ...(photo.watermarkedThumbnailUrl
+        ? { watermarkedThumbnailUrl: photo.watermarkedThumbnailUrl }
+        : {}),
       fileName: photo.fileName,
       faceIndex: idx,
       descriptor: face.descriptor,
@@ -549,6 +579,13 @@ export const fetchEventPhotoDescriptors = async (
       cloudinaryPublicId: String(data.cloudinaryPublicId || ''),
       imageUrl: String(data.imageUrl || ''),
       thumbnailUrl: String(data.thumbnailUrl || data.imageUrl || ''),
+      ...(typeof data.watermarkedUrl === 'string' && data.watermarkedUrl
+        ? { watermarkedUrl: data.watermarkedUrl }
+        : {}),
+      ...(typeof data.watermarkedThumbnailUrl === 'string' &&
+      data.watermarkedThumbnailUrl
+        ? { watermarkedThumbnailUrl: data.watermarkedThumbnailUrl }
+        : {}),
       fileName: String(data.fileName || ''),
       faceIndex: typeof data.faceIndex === 'number' ? data.faceIndex : 0,
       descriptor: Array.isArray(data.descriptor) ? data.descriptor : [],
