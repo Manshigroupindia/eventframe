@@ -21,5 +21,7 @@ logs/
 !.vscode/extensions.json
 
 hosting-backend/*.json
+hosting-backend/credentials/
+*-firebase-adminsdk-*.json
 hosting-backend.zip
 

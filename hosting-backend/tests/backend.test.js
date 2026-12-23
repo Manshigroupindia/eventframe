@@ -11,7 +11,13 @@ const crypto = require('node:crypto');
 const config = require('../src/config/env');
 const {
   admin,
+  AUTH_APP_NAME,
+  FIRESTORE_APP_NAME,
+  getAuthApp,
+  getFirestoreApp,
   initializeFirebaseAdmin,
+  isAuthReady,
+  isFirestoreReady,
   isFirebaseReady,
   getFirestore,
   getAuth,
@@ -27,19 +33,27 @@ const {
   buildCloudinaryWatermarkTransforms,
   WATERMARK_ASSET_PATH,
 } = require('../src/services/watermarkService');
+const {
+  invalidateCloudinaryLibraryCache,
+} = require('../src/services/cloudinaryLibraryService');
 const { createApp } = require('../src/app');
 
 const makeDescriptor = (fillValue = 0) => Array.from({ length: 128 }, () => fillValue);
 
 const createInMemoryDb = ({
   registrations = {},
+  events = {},
   photos = {},
   photoDescriptors = [],
   settings = {},
+  cloudinaryAuditLogs = [],
 } = {}) => {
   const store = {
     registrations: new Map(
       Object.entries(registrations).map(([id, data]) => [id, { ...data }])
+    ),
+    events: new Map(
+      Object.entries(events).map(([id, data]) => [id, { ...data }])
     ),
     photos: new Map(
       Object.entries(photos).map(([id, data]) => [id, { ...data }])
@@ -53,10 +67,22 @@ const createInMemoryDb = ({
     })),
     matchResults: [],
     downloadLogs: [],
+    cloudinaryAuditLogs: [...cloudinaryAuditLogs],
   };
 
   const db = {
     collection(name) {
+      if (name === 'events') {
+        return {
+          async get() {
+            const docs = [];
+            for (const [id, data] of store.events.entries()) {
+              docs.push({ id, data: () => ({ ...data }) });
+            }
+            return { docs };
+          },
+        };
+      }
       if (name === 'registrations') {
         return {
           doc(id) {
@@ -105,6 +131,9 @@ const createInMemoryDb = ({
                 const existing = store.photos.get(id);
                 if (!existing) throw new Error(`Missing photo ${id}`);
                 store.photos.set(id, { ...existing, ...patch });
+              },
+              async delete() {
+                store.photos.delete(id);
               },
             };
           },
@@ -170,6 +199,10 @@ const createInMemoryDb = ({
                       async update(patch) {
                         doc.data = { ...doc.data, ...patch };
                       },
+                      async delete() {
+                        const idx = store.photoDescriptors.indexOf(doc);
+                        if (idx >= 0) store.photoDescriptors.splice(idx, 1);
+                      },
                     },
                   }));
                 return { docs };
@@ -195,6 +228,34 @@ const createInMemoryDb = ({
             const id = `dl_${store.downloadLogs.length + 1}`;
             store.downloadLogs.push({ id, ...docData });
             return { id };
+          },
+        };
+      }
+
+      if (name === 'cloudinaryAuditLogs') {
+        return {
+          async add(docData) {
+            const id = `audit_${store.cloudinaryAuditLogs.length + 1}`;
+            store.cloudinaryAuditLogs.push({ id, ...docData });
+            return { id };
+          },
+          orderBy() {
+            return {
+              limit(maxItems) {
+                return {
+                  async get() {
+                    const docs = [...store.cloudinaryAuditLogs]
+                      .reverse()
+                      .slice(0, maxItems)
+                      .map((entry) => ({
+                        id: entry.id,
+                        data: () => ({ ...entry }),
+                      }));
+                    return { docs };
+                  },
+                };
+              },
+            };
           },
         };
       }
@@ -722,6 +783,119 @@ describe('EventFrame Hosting Backend', () => {
     }
   });
 
+  it('initializes separate named Admin instances for old Auth (eventframe-e853f) and new Firestore (eventframe-1)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ef-dual-'));
+    const authJsonPath = path.join(tmpDir, 'auth-sa.json');
+    const fsJsonPath = path.join(tmpDir, 'fs-sa.json');
+
+    const { privateKey: authKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const { privateKey: fsKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+
+    fs.writeFileSync(
+      authJsonPath,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: 'eventframe-e853f',
+        private_key_id: 'auth-k1',
+        private_key: authKey,
+        client_email: 'auth-sa@eventframe-e853f.iam.gserviceaccount.com',
+        client_id: '111',
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      fsJsonPath,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: 'eventframe-1',
+        private_key_id: 'fs-k1',
+        private_key: fsKey,
+        client_email: 'fs-sa@eventframe-1.iam.gserviceaccount.com',
+        client_id: '222',
+      }),
+      'utf8'
+    );
+
+    const prevEnv = {
+      FIREBASE_AUTH_PROJECT_ID: process.env.FIREBASE_AUTH_PROJECT_ID,
+      FIREBASE_AUTH_CREDENTIALS: process.env.FIREBASE_AUTH_CREDENTIALS,
+      FIREBASE_FIRESTORE_PROJECT_ID: process.env.FIREBASE_FIRESTORE_PROJECT_ID,
+      FIREBASE_FIRESTORE_CREDENTIALS: process.env.FIREBASE_FIRESTORE_CREDENTIALS,
+      GOOGLE_APPLICATION_CREDENTIALS: process.env.GOOGLE_APPLICATION_CREDENTIALS,
+      FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
+    };
+
+    try {
+      await Promise.all(admin.apps.map((existing) => existing.delete()));
+      resetFirebaseAdminForTests();
+
+      delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+      process.env.FIREBASE_PROJECT_ID = 'eventframe-e853f';
+      process.env.FIREBASE_AUTH_PROJECT_ID = 'eventframe-e853f';
+      process.env.FIREBASE_AUTH_CREDENTIALS = authJsonPath;
+      process.env.FIREBASE_FIRESTORE_PROJECT_ID = 'eventframe-1';
+      process.env.FIREBASE_FIRESTORE_CREDENTIALS = fsJsonPath;
+
+      const result = initializeFirebaseAdmin();
+      assert.ok(result);
+      assert.equal(isAuthReady(), true);
+      assert.equal(isFirestoreReady(), true);
+      assert.equal(isFirebaseReady(), true);
+
+      const authApp = getAuthApp();
+      const firestoreApp = getFirestoreApp();
+      const authInstance = getAuth();
+      const firestoreInstance = getFirestore();
+
+      assert.equal(authApp.name, AUTH_APP_NAME);
+      assert.equal(authApp.options.projectId, 'eventframe-e853f');
+      assert.equal(authInstance.app.name, AUTH_APP_NAME);
+      assert.equal(authInstance.app.options.projectId, 'eventframe-e853f');
+
+      assert.equal(firestoreApp.name, FIRESTORE_APP_NAME);
+      assert.equal(firestoreApp.options.projectId, 'eventframe-1');
+      assert.equal(typeof firestoreInstance.collection, 'function');
+      assert.notEqual(firestoreInstance, admin.firestore(authApp));
+
+      const diag = getDiagnostics();
+      assert.equal(diag.authReady, true);
+      assert.equal(diag.firestoreReady, true);
+      assert.equal(diag.auth.serviceAccountProjectIdMatches, true);
+      assert.equal(diag.firestore.serviceAccountProjectIdMatches, true);
+      assert.doesNotMatch(JSON.stringify(diag), /BEGIN PRIVATE KEY/);
+
+      // Ensure missing FIREBASE_FIRESTORE_CREDENTIALS does NOT fall back to old auth credentials
+      await Promise.all(admin.apps.map((existing) => existing.delete()));
+      resetFirebaseAdminForTests();
+      delete process.env.FIREBASE_AUTH_CREDENTIALS;
+      delete process.env.FIREBASE_FIRESTORE_CREDENTIALS;
+      process.env.GOOGLE_APPLICATION_CREDENTIALS = authJsonPath;
+      process.env.FIREBASE_FIRESTORE_PROJECT_ID = 'eventframe-1';
+
+      initializeFirebaseAdmin();
+      assert.equal(isAuthReady(), true);
+      assert.equal(isFirestoreReady(), false);
+      assert.equal(isFirebaseReady(), false);
+      assert.throws(() => getFirestore(), { statusCode: 503 });
+    } finally {
+      await Promise.all(admin.apps.map((existing) => existing.delete()));
+      resetFirebaseAdminForTests();
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('inspects and sets admin custom claim safely via adminBootstrapService while preserving existing claims', async () => {
     const claimsByUid = {
       uid_admin_1: { role: 'owner' },
@@ -1160,6 +1334,278 @@ describe('EventFrame Hosting Backend', () => {
         assert.equal(matchBody.matches[0].isWatermarked, true);
       });
     } finally {
+      config.cloudinaryApiKey = prevKey;
+      config.cloudinaryApiSecret = prevSecret;
+      config.adminEmails = prevEmails;
+    }
+  });
+
+  it('fetches all Cloudinary images across next_cursor pages (>500), detects linked EventFrame photos, protects linked photos by default, chunk-deletes safely, preserves events/downloads, and logs audit history', async () => {
+    const prevKey = config.cloudinaryApiKey;
+    const prevSecret = config.cloudinaryApiSecret;
+    const prevEmails = [...config.adminEmails];
+    config.cloudinaryApiKey = 'test_api_key';
+    config.cloudinaryApiSecret = 'test_secret_never_exposed';
+    config.adminEmails = ['eventframe@jantalive.in'];
+    invalidateCloudinaryLibraryCache();
+
+    // Generate 510 Cloudinary assets across 2 pages (500 + 10) to prove next_cursor never stops at 100 or 500
+    const page1Assets = Array.from({ length: 500 }, (_, i) => ({
+      asset_id: `asset_${i}`,
+      public_id: i === 0 ? 'eventframe/events/evt_1/linked_p1' : `misc/unused/img_${i}`,
+      format: 'jpg',
+      width: 1200,
+      height: 800,
+      bytes: 204800,
+      created_at: new Date(Date.UTC(2026, 11, 1, 12, 0, 500 - i)).toISOString(),
+      url: `http://res.cloudinary.com/nsuoczn1/image/upload/v1/misc/unused/img_${i}.jpg`,
+      secure_url:
+        i === 0
+          ? 'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_1/linked_p1.jpg'
+          : `https://res.cloudinary.com/nsuoczn1/image/upload/v1/misc/unused/img_${i}.jpg`,
+    }));
+
+    const page2Assets = Array.from({ length: 10 }, (_, j) => ({
+      asset_id: `asset_${500 + j}`,
+      public_id: j === 0 ? 'legacy/by_url_match' : `archive/old_${j}`,
+      format: 'png',
+      width: 800,
+      height: 800,
+      bytes: 102400,
+      created_at: new Date(Date.UTC(2026, 10, 1, 12, 0, j)).toISOString(),
+      url: `http://res.cloudinary.com/nsuoczn1/image/upload/v1/archive/old_${j}.png`,
+      secure_url:
+        j === 0
+          ? 'https://res.cloudinary.com/nsuoczn1/image/upload/v99/legacy/by_url_match.png'
+          : `https://res.cloudinary.com/nsuoczn1/image/upload/v1/archive/old_${j}.png`,
+    }));
+
+    const { db, store } = createInMemoryDb({
+      events: {
+        evt_1: { title: 'Iconic Gala Night' },
+      },
+      registrations: {
+        reg_keep: { eventId: 'evt_1', fullName: 'Keep Me', consent: true },
+      },
+      photos: {
+        fs_photo_1: {
+          eventId: 'evt_1',
+          cloudinaryPublicId: 'eventframe/events/evt_1/linked_p1',
+          imageUrl:
+            'https://res.cloudinary.com/nsuoczn1/image/upload/v1/eventframe/events/evt_1/linked_p1.jpg',
+          fileName: 'linked_p1.jpg',
+        },
+        fs_photo_2: {
+          eventId: 'evt_1',
+          cloudinaryPublicId: 'different_id_url_fallback',
+          imageUrl:
+            'https://res.cloudinary.com/nsuoczn1/image/upload/v123/legacy/by_url_match.png',
+          fileName: 'by_url_match.png',
+        },
+      },
+      photoDescriptors: [
+        { photoId: 'fs_photo_1', eventId: 'evt_1', descriptor: makeDescriptor(0.1) },
+      ],
+    });
+    store.downloadLogs.push({ id: 'dl_keep', registrationId: 'reg_keep', eventId: 'evt_1', downloadCount: 2 });
+
+    const listCalls = [];
+    const deleteCalls = [];
+
+    const app = createApp({
+      getDbFn: () => db,
+      serverTimestampFn: () => '2026-12-23T10:00:00.000Z',
+      getAuthFn: () => ({
+        async verifyIdToken(token) {
+          if (token === 'admin-token') {
+            return { uid: 'uid_admin', email: 'eventframe@jantalive.in' };
+          }
+          throw new Error('Unauthorized');
+        },
+      }),
+      fetchFn: async (url, options = {}) => {
+        if (options.method === 'GET' && url.includes('/resources/image/upload')) {
+          listCalls.push(url);
+          const u = new URL(url);
+          const cursor = u.searchParams.get('next_cursor');
+          if (!cursor) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return { resources: page1Assets, next_cursor: 'cursor_page_2' };
+              },
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { resources: page2Assets };
+            },
+          };
+        }
+
+        if (options.method === 'DELETE' && url.includes('/resources/image/upload')) {
+          const u = new URL(url);
+          const publicIds = u.searchParams.getAll('public_ids[]');
+          deleteCalls.push(publicIds);
+          const deleted = {};
+          for (const pid of publicIds) {
+            deleted[pid] = pid === 'misc/unused/img_30' ? 'not_found' : 'deleted';
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { deleted };
+            },
+          };
+        }
+
+        throw new Error(`Unexpected fetch ${options.method} ${url}`);
+      },
+    });
+
+    try {
+      await withServer(app, async (baseUrl) => {
+        // 1. Unauthenticated blocked
+        const noAuth = await fetch(`${baseUrl}/admin/cloudinary/media`);
+        assert.equal(noAuth.status, 401);
+
+        // 2. Fetch all 510 assets across next_cursor pages & verify linked vs unlinked counts
+        const listRes = await fetch(
+          `${baseUrl}/admin/cloudinary/media?page=1&pageSize=20&sort=oldest`,
+          {
+            headers: { Authorization: 'Bearer admin-token' },
+          }
+        );
+        assert.equal(listRes.status, 200);
+        const listBody = await listRes.json();
+        assert.equal(listCalls.length, 2); // Retrieved both pages via next_cursor
+        assert.equal(listBody.totalCount, 510);
+        assert.equal(listBody.linkedCount, 2); // linked_p1 + legacy/by_url_match
+        assert.equal(listBody.unlinkedCount, 508);
+        assert.equal(listBody.items.length, 20);
+        assert.doesNotMatch(JSON.stringify(listBody), /test_secret_never_exposed/);
+
+        // Subsequent cached query should NOT hit Cloudinary Admin API again
+        const cachedFilter = await fetch(
+          `${baseUrl}/admin/cloudinary/media?linkFilter=linked`,
+          {
+            headers: { Authorization: 'Bearer admin-token' },
+          }
+        );
+        assert.equal(cachedFilter.status, 200);
+        const linkedBody = await cachedFilter.json();
+        assert.equal(listCalls.length, 2);
+        assert.equal(linkedBody.filteredCount, 2);
+        assert.equal(linkedBody.items[0].linkedEventName, 'Iconic Gala Night');
+
+        // 3. Reject missing DELETE confirmation text
+        const badConfirm = await fetch(`${baseUrl}/admin/cloudinary/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({
+            assets: [{ publicId: 'misc/unused/img_1' }],
+            confirmText: 'WRONG',
+          }),
+        });
+        assert.equal(badConfirm.status, 400);
+
+        // 4. Linked event photos MUST be blocked by default
+        const blockedLinked = await fetch(`${baseUrl}/admin/cloudinary/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({
+            assets: [
+              { publicId: 'eventframe/events/evt_1/linked_p1' },
+              { publicId: 'misc/unused/img_1' },
+            ],
+            confirmText: 'DELETE',
+            allowLinkedDeletion: false,
+          }),
+        });
+        assert.equal(blockedLinked.status, 403);
+        const blockedBody = await blockedLinked.json();
+        assert.equal(blockedBody.linkedAssets.length, 1);
+        assert.equal(deleteCalls.length, 0);
+
+        // 5. Bulk delete 30 unlinked items (tests chunking: 25 + 5 = 2 calls)
+        const unlinked30 = Array.from({ length: 30 }, (_, idx) => ({
+          publicId: `misc/unused/img_${idx + 1}`,
+          assetId: `asset_${idx + 1}`,
+          fileName: `img_${idx + 1}.jpg`,
+        }));
+        const bulkRes = await fetch(`${baseUrl}/admin/cloudinary/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({
+            assets: unlinked30,
+            confirmText: 'DELETE',
+            allowLinkedDeletion: false,
+          }),
+        });
+        assert.equal(bulkRes.status, 200);
+        const bulkBody = await bulkRes.json();
+        assert.equal(deleteCalls.length, 2);
+        assert.equal(bulkBody.deletedCount, 29);
+        assert.equal(bulkBody.notFoundCount, 1);
+        assert.equal(bulkBody.firestorePhotosRemoved, 0);
+
+        // 6. Explicit confirmation allows deleting linked event photo & cleans up Firestore photo + descriptors ONLY
+        const delLinked = await fetch(`${baseUrl}/admin/cloudinary/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer admin-token',
+          },
+          body: JSON.stringify({
+            assets: [
+              {
+                publicId: 'eventframe/events/evt_1/linked_p1',
+                assetId: 'asset_0',
+                fileName: 'linked_p1.jpg',
+              },
+            ],
+            confirmText: 'DELETE',
+            allowLinkedDeletion: true,
+          }),
+        });
+        assert.equal(delLinked.status, 200);
+        const delLinkedBody = await delLinked.json();
+        assert.equal(delLinkedBody.deletedCount, 1);
+        assert.equal(delLinkedBody.firestorePhotosRemoved, 1);
+
+        // Event, registration, downloadLogs preserved; fs_photo_1 & its descriptor removed
+        assert.equal(store.photos.has('fs_photo_1'), false);
+        assert.equal(store.photoDescriptors.length, 0);
+        assert.equal(store.events.has('evt_1'), true);
+        assert.equal(store.registrations.has('reg_keep'), true);
+        assert.equal(store.downloadLogs.length, 1);
+
+        // 7. Audit logs recorded & fetchable
+        const auditRes = await fetch(`${baseUrl}/admin/cloudinary/audit-logs?limit=50`, {
+          headers: { Authorization: 'Bearer admin-token' },
+        });
+        assert.equal(auditRes.status, 200);
+        const auditBody = await auditRes.json();
+        assert.equal(auditBody.items.length, 31);
+        assert.equal(auditBody.items[0].publicId, 'eventframe/events/evt_1/linked_p1');
+        assert.equal(auditBody.items[0].linkedToEvent, true);
+        assert.equal(auditBody.items[0].adminEmail, 'eventframe@jantalive.in');
+      });
+    } finally {
+      invalidateCloudinaryLibraryCache();
       config.cloudinaryApiKey = prevKey;
       config.cloudinaryApiSecret = prevSecret;
       config.adminEmails = prevEmails;

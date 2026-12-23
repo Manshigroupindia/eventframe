@@ -25,6 +25,7 @@ import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
 import { AdminEventsPage } from './pages/admin/AdminEventsPage';
 import { AdminEventFormPage } from './pages/admin/AdminEventFormPage';
 import { AdminPhotosPage } from './pages/admin/AdminPhotosPage';
+import { AdminCloudinaryLibraryPage } from './pages/admin/AdminCloudinaryLibraryPage';
 import { AdminAttendeesPage } from './pages/admin/AdminAttendeesPage';
 import { AdminAttendeeDetailsPage } from './pages/admin/AdminAttendeeDetailsPage';
 import { AdminDownloadsPage } from './pages/admin/AdminDownloadsPage';
@@ -62,6 +63,7 @@ export function App() {
               <Route path="events/new" element={<AdminEventFormPage />} />
               <Route path="events/:eventId/edit" element={<AdminEventFormPage />} />
               <Route path="photos" element={<AdminPhotosPage />} />
+              <Route path="cloudinary-library" element={<AdminCloudinaryLibraryPage />} />
               <Route path="attendees" element={<AdminAttendeesPage />} />
               <Route path="attendees/:attendeeId" element={<AdminAttendeeDetailsPage />} />
               <Route path="downloads" element={<AdminDownloadsPage />} />

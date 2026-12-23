@@ -58,7 +58,7 @@ const createApp = (deps = {}) => {
 
   app.use(createHealthRouter({ isFirebaseReadyFn }));
   app.use(createMatchingRouter({ getDbFn, serverTimestampFn }));
-  app.use(createCloudinaryRouter({ getAuthFn, fetchFn }));
+  app.use(createCloudinaryRouter({ getDbFn, getAuthFn, serverTimestampFn, fetchFn }));
   app.use(createWatermarkRouter({ getDbFn, getAuthFn, serverTimestampFn, fetchFn }));
 
   if (

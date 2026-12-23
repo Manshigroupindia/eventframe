@@ -3,81 +3,98 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Load config and firebaseAdmin modules
 const config = require('../src/config/env');
 const {
+  AUTH_APP_NAME,
+  FIRESTORE_APP_NAME,
   initializeFirebaseAdmin,
+  isAuthReady,
+  isFirestoreReady,
   isFirebaseReady,
+  getAuthApp,
+  getFirestoreApp,
   getFirestore,
   getAuth,
   getDiagnostics,
 } = require('../src/config/firebaseAdmin');
 
+const printRoleSummary = (label, roleDiag) => {
+  if (!roleDiag) return;
+  console.log(`\n--- ${label} (${roleDiag.appName}) ---`);
+  console.log('Configured Project ID       :', roleDiag.configuredProjectId || '(not set)');
+  console.log('Credential Source           :', roleDiag.credentialSource || 'none');
+  console.log('Credential Path Set         :', Boolean(roleDiag.credentialPathSet));
+  console.log('Resolved Credential Path    :', roleDiag.resolvedCredentialPath || '(not set)');
+  console.log('File Exists                 :', Boolean(roleDiag.fileExists));
+  console.log('Node Can Read File          :', Boolean(roleDiag.canReadFile));
+  if (roleDiag.serviceAccountProjectIdMatches !== null) {
+    console.log('JSON project_id Matches Env :', roleDiag.serviceAccountProjectIdMatches);
+  }
+  console.log('Instance Ready              :', Boolean(roleDiag.ready));
+  if (roleDiag.error) {
+    console.error('Error Name                  :', roleDiag.error.name);
+    console.error('Error Code                  :', roleDiag.error.code || 'none');
+    console.error('Error Message               :', roleDiag.error.message);
+  }
+};
+
 const runDiagnostics = () => {
   const envFilePath = path.resolve(__dirname, '../.env');
-  const rawEnvVal = process.env.GOOGLE_APPLICATION_CREDENTIALS || '';
 
-  console.log('=== EventFrame Firebase Admin Diagnostic Check ===');
-  console.log('Node version                  :', process.version);
-  console.log('Working directory             :', process.cwd());
-  console.log('Local .env file present       :', fs.existsSync(envFilePath));
-  console.log('FIREBASE_PROJECT_ID           :', config.firebaseProjectId || '(not set)');
-  console.log('GOOGLE_APPLICATION_CREDENTIALS set:', Boolean(rawEnvVal.trim()));
-  console.log(
-    'Resolved credential path      :',
-    config.googleApplicationCredentials || '(not set)'
-  );
+  console.log('=== EventFrame Dual Firebase Admin Diagnostic Check ===');
+  console.log('Node version                :', process.version);
+  console.log('Working directory           :', process.cwd());
+  console.log('Local .env file present     :', fs.existsSync(envFilePath));
+  console.log('Auth Project ID             :', config.firebaseAuthProjectId);
+  console.log('Firestore Project ID        :', config.firebaseFirestoreProjectId);
 
-  // Re-run initialization cleanly to observe fresh diagnostics
   initializeFirebaseAdmin();
   const diag = getDiagnostics() || {};
 
-  console.log('Credential source selected    :', diag.credentialSource || 'none');
-  console.log('Credential file exists        :', Boolean(diag.fileExists));
-  console.log('Credential is regular file    :', Boolean(diag.isRegularFile));
-  console.log('Node process can read file    :', Boolean(diag.canReadFile));
-  if (diag.fileSizeBytes !== null && diag.fileSizeBytes !== undefined) {
-    console.log('Credential file size (bytes)  :', diag.fileSizeBytes);
-  }
-  if (diag.readCheckErrorCode) {
-    console.log('File read error code          :', diag.readCheckErrorCode);
-  }
-  if (diag.serviceAccountProjectIdMatches !== null) {
-    console.log(
-      'JSON project_id matches env   :',
-      diag.serviceAccountProjectIdMatches
-    );
-  }
+  printRoleSummary('Auth Admin Instance (OLD Project)', diag.auth);
+  printRoleSummary('Firestore Admin Instance (NEW Project)', diag.firestore);
 
-  let servicesBound = false;
-  let serviceBindError = null;
+  let authBound = false;
+  let firestoreBound = false;
+  let bindError = null;
 
-  if (isFirebaseReady()) {
+  if (isAuthReady() && isFirestoreReady()) {
     try {
-      getFirestore();
-      getAuth();
-      servicesBound = true;
+      const authApp = getAuthApp();
+      const firestoreApp = getFirestoreApp();
+      const auth = getAuth();
+      const db = getFirestore();
+      authBound = Boolean(
+        authApp &&
+          authApp.name === AUTH_APP_NAME &&
+          auth &&
+          typeof auth.verifyIdToken === 'function'
+      );
+      firestoreBound = Boolean(
+        firestoreApp &&
+          firestoreApp.name === FIRESTORE_APP_NAME &&
+          db &&
+          typeof db.collection === 'function'
+      );
     } catch (err) {
-      serviceBindError = err instanceof Error ? err.message : String(err);
+      bindError = err instanceof Error ? err.message : String(err);
     }
   }
 
-  console.log('firebaseReady                 :', isFirebaseReady() && servicesBound);
+  console.log('\n--- Overall Status ---');
+  console.log('authReady                   :', isAuthReady() && authBound);
+  console.log('firestoreReady              :', isFirestoreReady() && firestoreBound);
+  console.log('firebaseReady               :', isFirebaseReady() && authBound && firestoreBound);
 
-  if (!isFirebaseReady() || !servicesBound) {
-    if (diag.error) {
-      console.error('Initialization error name     :', diag.error.name);
-      console.error('Initialization error code     :', diag.error.code || 'none');
-      console.error('Initialization error message  :', diag.error.message);
-    }
-    if (serviceBindError) {
-      console.error('Service binding error         :', serviceBindError);
+  if (!isFirebaseReady() || !authBound || !firestoreBound) {
+    if (bindError) {
+      console.error('Service binding error       :', bindError);
     }
     process.exitCode = 1;
     return;
   }
 
-  console.log('Result                        : OK (Firebase Admin SDK is ready)');
+  console.log('Result                      : OK (Both Auth & Firestore Admin instances are ready)');
   process.exitCode = 0;
 };
 

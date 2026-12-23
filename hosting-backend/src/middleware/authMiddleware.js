@@ -50,6 +50,7 @@ const createRequireAdminAuth = (getAuthFn) => async (req, res, next) => {
     }
     req.adminUser = {
       uid: decodedToken.uid,
+      email: typeof decodedToken.email === 'string' ? decodedToken.email : null,
     };
     next();
   } catch (err) {

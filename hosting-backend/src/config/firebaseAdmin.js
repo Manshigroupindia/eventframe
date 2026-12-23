@@ -4,9 +4,14 @@ const fs = require('node:fs');
 const admin = require('firebase-admin');
 const config = require('../config/env');
 
+const AUTH_APP_NAME = 'eventframe-auth';
+const FIRESTORE_APP_NAME = 'eventframe-firestore';
+
+let authAppInstance = null;
+let firestoreAppInstance = null;
+let authInitError = null;
+let firestoreInitError = null;
 let initError = null;
-let initErrorDetails = null;
-let initializedApp = null;
 let lastDiagnostics = null;
 
 /**
@@ -122,103 +127,209 @@ const parseAndValidateServiceAccountJson = (rawText, sourceLabel) => {
   return parsed;
 };
 
-const resolveCurrentGoogleCredentialPath = () => {
-  const liveEnv = config.cleanEnvString(process.env.GOOGLE_APPLICATION_CREDENTIALS);
-  if (liveEnv) {
-    return config.resolveFilePath(liveEnv);
+const getRoleSettings = (role) => {
+  const legacyPath =
+    config.cleanEnvString(process.env.GOOGLE_APPLICATION_CREDENTIALS) ||
+    config.googleApplicationCredentials;
+  const legacyJson =
+    config.cleanEnvString(process.env.FIREBASE_SERVICE_ACCOUNT_JSON) ||
+    config.firebaseServiceAccountJson;
+  const legacyEmail =
+    config.cleanEnvString(process.env.FIREBASE_CLIENT_EMAIL) || config.firebaseClientEmail;
+  const legacyKey =
+    config.cleanEnvString(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n') ||
+    config.firebasePrivateKey;
+  const legacyProjectId =
+    config.cleanEnvString(process.env.FIREBASE_PROJECT_ID) || config.firebaseProjectId;
+
+  if (role === 'auth') {
+    const explicitAuthPath =
+      config.cleanEnvString(process.env.FIREBASE_AUTH_CREDENTIALS) ||
+      config.firebaseAuthCredentials;
+    const explicitAuthJson =
+      config.cleanEnvString(process.env.FIREBASE_AUTH_SERVICE_ACCOUNT_JSON) ||
+      config.firebaseAuthServiceAccountJson;
+    const explicitAuthEmail =
+      config.cleanEnvString(process.env.FIREBASE_AUTH_CLIENT_EMAIL) ||
+      config.firebaseAuthClientEmail;
+    const explicitAuthKey =
+      config.cleanEnvString(process.env.FIREBASE_AUTH_PRIVATE_KEY).replace(/\\n/g, '\n') ||
+      config.firebaseAuthPrivateKey;
+
+    const hasExplicitAuth = Boolean(
+      explicitAuthPath || explicitAuthJson || (explicitAuthEmail && explicitAuthKey)
+    );
+
+    return {
+      role: 'auth',
+      appName: AUTH_APP_NAME,
+      pathEnvName: explicitAuthPath ? 'FIREBASE_AUTH_CREDENTIALS' : 'GOOGLE_APPLICATION_CREDENTIALS',
+      credentialsPath: hasExplicitAuth ? explicitAuthPath : legacyPath,
+      serviceAccountJson: hasExplicitAuth ? explicitAuthJson : legacyJson,
+      clientEmail: hasExplicitAuth ? explicitAuthEmail : legacyEmail,
+      privateKey: hasExplicitAuth ? explicitAuthKey : legacyKey,
+      projectId:
+        config.cleanEnvString(process.env.FIREBASE_AUTH_PROJECT_ID) ||
+        config.firebaseAuthProjectId ||
+        legacyProjectId ||
+        'eventframe-e853f',
+    };
   }
-  return config.googleApplicationCredentials || '';
+
+  const explicitFsPath =
+    config.cleanEnvString(process.env.FIREBASE_FIRESTORE_CREDENTIALS) ||
+    config.firebaseFirestoreCredentials;
+  const explicitFsJson =
+    config.cleanEnvString(process.env.FIREBASE_FIRESTORE_SERVICE_ACCOUNT_JSON) ||
+    config.firebaseFirestoreServiceAccountJson;
+  const explicitFsEmail =
+    config.cleanEnvString(process.env.FIREBASE_FIRESTORE_CLIENT_EMAIL) ||
+    config.firebaseFirestoreClientEmail;
+  const explicitFsKey =
+    config.cleanEnvString(process.env.FIREBASE_FIRESTORE_PRIVATE_KEY).replace(/\\n/g, '\n') ||
+    config.firebaseFirestorePrivateKey;
+
+  const hasExplicitFsCreds = Boolean(
+    explicitFsPath || explicitFsJson || (explicitFsEmail && explicitFsKey)
+  );
+  const explicitFsProjectId = cleanProjectOrDefault(
+    process.env.FIREBASE_FIRESTORE_PROJECT_ID,
+    hasExplicitFsCreds ? 'eventframe-1' : ''
+  );
+
+  // Never silently point an explicit new Firestore projectId (e.g. eventframe-1)
+  // to the old Auth project's legacy service-account file.
+  const disallowLegacyFallback = Boolean(
+    explicitFsProjectId && explicitFsProjectId !== legacyProjectId && !hasExplicitFsCreds
+  );
+
+  return {
+    role: 'firestore',
+    appName: FIRESTORE_APP_NAME,
+    pathEnvName: explicitFsPath
+      ? 'FIREBASE_FIRESTORE_CREDENTIALS'
+      : 'GOOGLE_APPLICATION_CREDENTIALS',
+    credentialsPath: hasExplicitFsCreds
+      ? explicitFsPath
+      : disallowLegacyFallback
+        ? ''
+        : legacyPath,
+    serviceAccountJson: hasExplicitFsCreds
+      ? explicitFsJson
+      : disallowLegacyFallback
+        ? ''
+        : legacyJson,
+    clientEmail: hasExplicitFsCreds
+      ? explicitFsEmail
+      : disallowLegacyFallback
+        ? ''
+        : legacyEmail,
+    privateKey: hasExplicitFsCreds
+      ? explicitFsKey
+      : disallowLegacyFallback
+        ? ''
+        : legacyKey,
+    projectId:
+      explicitFsProjectId ||
+      (hasExplicitFsCreds ? 'eventframe-1' : config.firebaseFirestoreProjectId || legacyProjectId),
+  };
 };
 
-const loadCredentialFromEnv = () => {
-  const liveGooglePath = resolveCurrentGoogleCredentialPath();
-  const fileCheck = inspectCredentialFile(liveGooglePath);
+function cleanProjectOrDefault(raw, fallback) {
+  const cleaned = config.cleanEnvString(raw);
+  return cleaned || fallback;
+}
 
-  const liveServiceAccountJson = config.cleanEnvString(process.env.FIREBASE_SERVICE_ACCOUNT_JSON) ||
-    config.firebaseServiceAccountJson;
-  const liveClientEmail = config.cleanEnvString(process.env.FIREBASE_CLIENT_EMAIL) ||
-    config.firebaseClientEmail;
-  const livePrivateKey = config.cleanEnvString(process.env.FIREBASE_PRIVATE_KEY).replace(/\\n/g, '\n') ||
-    config.firebasePrivateKey;
-  const configuredProjectId = config.cleanEnvString(process.env.FIREBASE_PROJECT_ID) ||
-    config.firebaseProjectId;
+const loadCredentialForRole = (roleSettings) => {
+  const fileCheck = inspectCredentialFile(roleSettings.credentialsPath);
 
   if (fileCheck.isSet) {
     if (!fileCheck.exists) {
       const err = new Error(
-        `GOOGLE_APPLICATION_CREDENTIALS file was not found at resolved path: ${fileCheck.resolvedPath}`
+        `${roleSettings.pathEnvName} file was not found at resolved path: ${fileCheck.resolvedPath}`
       );
       err.code = fileCheck.readErrorCode || 'ENOENT';
       throw err;
     }
     if (!fileCheck.canRead) {
       const err = new Error(
-        `GOOGLE_APPLICATION_CREDENTIALS file is not readable by Node process (${fileCheck.readErrorCode || 'EACCES'}): ${fileCheck.resolvedPath}`
+        `${roleSettings.pathEnvName} file is not readable by Node process (${fileCheck.readErrorCode || 'EACCES'}): ${fileCheck.resolvedPath}`
       );
       err.code = fileCheck.readErrorCode || 'EACCES';
       throw err;
     }
 
     const raw = fs.readFileSync(fileCheck.resolvedPath, 'utf8');
-    const parsed = parseAndValidateServiceAccountJson(raw, 'GOOGLE_APPLICATION_CREDENTIALS');
+    const parsed = parseAndValidateServiceAccountJson(raw, roleSettings.pathEnvName);
     return {
-      source: 'GOOGLE_APPLICATION_CREDENTIALS',
-      projectId: configuredProjectId || parsed.project_id,
+      source: roleSettings.pathEnvName,
+      projectId: roleSettings.projectId || parsed.project_id,
       jsonProjectId: parsed.project_id || null,
       fileCheck,
       credential: admin.credential.cert(parsed),
     };
   }
 
-  if (liveServiceAccountJson) {
-    let rawJson = liveServiceAccountJson;
+  if (roleSettings.serviceAccountJson) {
+    let rawJson = roleSettings.serviceAccountJson;
     if (!rawJson.startsWith('{')) {
       rawJson = Buffer.from(rawJson, 'base64').toString('utf8');
     }
-    const parsed = parseAndValidateServiceAccountJson(rawJson, 'FIREBASE_SERVICE_ACCOUNT_JSON');
+    const label =
+      roleSettings.role === 'auth'
+        ? 'FIREBASE_AUTH_SERVICE_ACCOUNT_JSON'
+        : 'FIREBASE_FIRESTORE_SERVICE_ACCOUNT_JSON';
+    const parsed = parseAndValidateServiceAccountJson(rawJson, label);
     return {
-      source: 'FIREBASE_SERVICE_ACCOUNT_JSON',
-      projectId: configuredProjectId || parsed.project_id,
+      source: label,
+      projectId: roleSettings.projectId || parsed.project_id,
       jsonProjectId: parsed.project_id || null,
       fileCheck,
       credential: admin.credential.cert(parsed),
     };
   }
 
-  if (liveClientEmail && livePrivateKey) {
+  if (roleSettings.clientEmail && roleSettings.privateKey) {
+    const label =
+      roleSettings.role === 'auth'
+        ? 'FIREBASE_AUTH_CLIENT_EMAIL'
+        : 'FIREBASE_FIRESTORE_CLIENT_EMAIL';
     return {
-      source: 'FIREBASE_CLIENT_EMAIL',
-      projectId: configuredProjectId,
+      source: label,
+      projectId: roleSettings.projectId,
       jsonProjectId: null,
       fileCheck,
       credential: admin.credential.cert({
-        projectId: configuredProjectId,
-        clientEmail: liveClientEmail,
-        privateKey: livePrivateKey,
+        projectId: roleSettings.projectId,
+        clientEmail: roleSettings.clientEmail,
+        privateKey: roleSettings.privateKey,
       }),
     };
   }
 
   return {
     source: 'none',
-    projectId: configuredProjectId,
+    projectId: roleSettings.projectId,
     jsonProjectId: null,
     fileCheck,
     credential: null,
   };
 };
 
-const buildBaseDiagnostics = ({
+const buildRoleDiagnostics = ({
+  roleSettings,
   source = 'none',
-  projectId = config.firebaseProjectId,
+  projectId = roleSettings.projectId,
   jsonProjectId = null,
   fileCheck,
-  firebaseReady = false,
+  ready = false,
   errorDetails = null,
 }) => ({
   ts: new Date().toISOString(),
+  role: roleSettings.role,
+  appName: roleSettings.appName,
   processUid: typeof process.getuid === 'function' ? process.getuid() : null,
-  googleApplicationCredentialsSet: fileCheck.isSet,
+  credentialPathSet: fileCheck.isSet,
   resolvedCredentialPath: fileCheck.resolvedPath,
   fileExists: fileCheck.exists,
   isRegularFile: fileCheck.isFile,
@@ -229,126 +340,218 @@ const buildBaseDiagnostics = ({
   configuredProjectId: projectId,
   serviceAccountProjectIdMatches:
     jsonProjectId && projectId ? jsonProjectId === projectId : null,
-  firebaseReady,
+  ready,
   error: errorDetails,
 });
 
-const initializeFirebaseAdmin = () => {
-  if (initializedApp && !initError && admin.apps.length > 0) {
-    return initializedApp;
-  }
+const findNamedApp = (appName) =>
+  admin.apps.find((existing) => existing && existing.name === appName) || null;
 
-  const preFileCheck = inspectCredentialFile(resolveCurrentGoogleCredentialPath());
+const initializeNamedRoleApp = (role) => {
+  const roleSettings = getRoleSettings(role);
+  const preFileCheck = inspectCredentialFile(roleSettings.credentialsPath);
   const attemptedSource = preFileCheck.isSet
-    ? 'GOOGLE_APPLICATION_CREDENTIALS'
-    : config.cleanEnvString(process.env.FIREBASE_SERVICE_ACCOUNT_JSON) || config.firebaseServiceAccountJson
-      ? 'FIREBASE_SERVICE_ACCOUNT_JSON'
-      : config.cleanEnvString(process.env.FIREBASE_CLIENT_EMAIL) || config.firebaseClientEmail
-        ? 'FIREBASE_CLIENT_EMAIL'
+    ? roleSettings.pathEnvName
+    : roleSettings.serviceAccountJson
+      ? `${role.toUpperCase()}_SERVICE_ACCOUNT_JSON`
+      : roleSettings.clientEmail
+        ? `${role.toUpperCase()}_CLIENT_EMAIL`
         : 'none';
 
   try {
-    if (admin.apps.length > 0) {
-      const existingApp = admin.app();
-      admin.firestore(existingApp);
-      admin.auth(existingApp);
-      initializedApp = existingApp;
-      initError = null;
-      initErrorDetails = null;
-      lastDiagnostics = buildBaseDiagnostics({
-        source: existingApp.options && existingApp.options.credential ? 'existing_app' : 'none',
-        projectId: (existingApp.options && existingApp.options.projectId) || config.firebaseProjectId,
-        fileCheck: preFileCheck,
-        firebaseReady: true,
-      });
-      return initializedApp;
-    }
+    let app = findNamedApp(roleSettings.appName);
+    let diagMeta = null;
 
-    const loaded = loadCredentialFromEnv();
-    if (!loaded.credential) {
-      const err = new Error(
-        'Firebase Admin credentials not configured. Set GOOGLE_APPLICATION_CREDENTIALS, FIREBASE_SERVICE_ACCOUNT_JSON, or FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY.'
+    if (!app) {
+      const loaded = loadCredentialForRole(roleSettings);
+      if (!loaded.credential) {
+        const missingMsg =
+          role === 'firestore'
+            ? 'Firestore Admin credentials not configured. Set FIREBASE_FIRESTORE_CREDENTIALS (or GOOGLE_APPLICATION_CREDENTIALS in single-project mode).'
+            : 'Auth Admin credentials not configured. Set FIREBASE_AUTH_CREDENTIALS or GOOGLE_APPLICATION_CREDENTIALS.';
+        const err = new Error(missingMsg);
+        err.code = 'MISSING_CREDENTIALS';
+        throw err;
+      }
+
+      app = admin.initializeApp(
+        {
+          credential: loaded.credential,
+          projectId: loaded.projectId,
+        },
+        roleSettings.appName
       );
-      err.code = 'MISSING_CREDENTIALS';
-      throw err;
+      diagMeta = loaded;
     }
 
-    const app = admin.initializeApp({
-      credential: loaded.credential,
-      projectId: loaded.projectId,
+    if (role === 'auth') {
+      admin.auth(app);
+    } else {
+      admin.firestore(app);
+    }
+
+    const diagnostics = buildRoleDiagnostics({
+      roleSettings,
+      source: diagMeta ? diagMeta.source : 'existing_named_app',
+      projectId:
+        (app.options && app.options.projectId) ||
+        (diagMeta && diagMeta.projectId) ||
+        roleSettings.projectId,
+      jsonProjectId: diagMeta ? diagMeta.jsonProjectId : null,
+      fileCheck: diagMeta ? diagMeta.fileCheck : preFileCheck,
+      ready: true,
     });
 
-    // Verify core Admin services bind cleanly before marking Firebase ready
-    admin.firestore(app);
-    admin.auth(app);
-
-    initializedApp = app;
-    initError = null;
-    initErrorDetails = null;
-    lastDiagnostics = buildBaseDiagnostics({
-      source: loaded.source,
-      projectId: loaded.projectId,
-      jsonProjectId: loaded.jsonProjectId,
-      fileCheck: loaded.fileCheck,
-      firebaseReady: true,
-    });
-
-    console.info('[FIREBASE_DIAG] Firebase Admin SDK initialized', JSON.stringify(lastDiagnostics));
-    return initializedApp;
+    return { app, error: null, diagnostics };
   } catch (err) {
     const safeErr = formatSafeError(err);
-    initializedApp = null;
-    initError = safeErr ? safeErr.message : 'Firebase Admin initialization failed.';
-    initErrorDetails = safeErr;
-    lastDiagnostics = buildBaseDiagnostics({
+    const diagnostics = buildRoleDiagnostics({
+      roleSettings,
       source: attemptedSource,
-      projectId: config.cleanEnvString(process.env.FIREBASE_PROJECT_ID) || config.firebaseProjectId,
+      projectId: roleSettings.projectId,
       fileCheck: preFileCheck,
-      firebaseReady: false,
+      ready: false,
       errorDetails: safeErr,
     });
-
-    console.error('[FIREBASE_DIAG] Firebase Admin SDK initialization failed', JSON.stringify(lastDiagnostics));
-    return null;
+    return { app: null, error: safeErr, diagnostics };
   }
+};
+
+const initializeFirebaseAdmin = () => {
+  const existingAuthApp = findNamedApp(AUTH_APP_NAME);
+  const existingFirestoreApp = findNamedApp(FIRESTORE_APP_NAME);
+
+  if (
+    authAppInstance &&
+    firestoreAppInstance &&
+    existingAuthApp &&
+    existingFirestoreApp &&
+    !authInitError &&
+    !firestoreInitError
+  ) {
+    return { authApp: authAppInstance, firestoreApp: firestoreAppInstance };
+  }
+
+  const authResult = initializeNamedRoleApp('auth');
+  const firestoreResult = initializeNamedRoleApp('firestore');
+
+  authAppInstance = authResult.app;
+  firestoreAppInstance = firestoreResult.app;
+  authInitError = authResult.error ? authResult.error.message : null;
+  firestoreInitError = firestoreResult.error ? firestoreResult.error.message : null;
+
+  const bothReady = Boolean(
+    authAppInstance && firestoreAppInstance && !authInitError && !firestoreInitError
+  );
+  initError = !bothReady
+    ? [
+        authInitError ? `Auth(${AUTH_APP_NAME}): ${authInitError}` : null,
+        firestoreInitError
+          ? `Firestore(${FIRESTORE_APP_NAME}): ${firestoreInitError}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' | ') || 'Firebase Admin initialization failed.'
+    : null;
+
+  const primaryDiag = !firestoreResult.diagnostics.ready
+    ? firestoreResult.diagnostics
+    : authResult.diagnostics;
+
+  lastDiagnostics = {
+    ts: new Date().toISOString(),
+    firebaseReady: bothReady,
+    authReady: Boolean(authAppInstance && !authInitError),
+    firestoreReady: Boolean(firestoreAppInstance && !firestoreInitError),
+    // Preserved top-level summary fields for existing diagnostics/tests
+    googleApplicationCredentialsSet: primaryDiag.credentialPathSet,
+    resolvedCredentialPath: primaryDiag.resolvedCredentialPath,
+    fileExists: primaryDiag.fileExists,
+    isRegularFile: primaryDiag.isRegularFile,
+    canReadFile: primaryDiag.canReadFile,
+    fileSizeBytes: primaryDiag.fileSizeBytes,
+    readCheckErrorCode: primaryDiag.readCheckErrorCode,
+    credentialSource: primaryDiag.credentialSource,
+    configuredProjectId: primaryDiag.configuredProjectId,
+    serviceAccountProjectIdMatches: primaryDiag.serviceAccountProjectIdMatches,
+    error: primaryDiag.error,
+    auth: authResult.diagnostics,
+    firestore: firestoreResult.diagnostics,
+  };
+
+  if (bothReady) {
+    console.info(
+      '[FIREBASE_DIAG] Firebase Admin SDK instances initialized',
+      JSON.stringify(lastDiagnostics)
+    );
+    return { authApp: authAppInstance, firestoreApp: firestoreAppInstance };
+  }
+
+  console.error(
+    '[FIREBASE_DIAG] Firebase Admin SDK initialization incomplete',
+    JSON.stringify(lastDiagnostics)
+  );
+  return null;
 };
 
 // Attempt initialization on module load without crashing /health
 initializeFirebaseAdmin();
 
-const getFirestore = () => {
-  const app = initializeFirebaseAdmin();
-  if (!app) {
-    const err = new Error('Firebase Admin SDK is not initialized.');
+const getAuthApp = () => {
+  if (!authAppInstance || !findNamedApp(AUTH_APP_NAME) || authInitError) {
+    initializeFirebaseAdmin();
+  }
+  if (!authAppInstance || authInitError) {
+    const err = new Error('Firebase Auth Admin SDK is not initialized.');
     err.statusCode = 503;
     throw err;
   }
-  return admin.firestore(app);
+  return authAppInstance;
 };
 
-const getAuth = () => {
-  const app = initializeFirebaseAdmin();
-  if (!app) {
-    const err = new Error('Firebase Admin SDK is not initialized.');
+const getFirestoreApp = () => {
+  if (!firestoreAppInstance || !findNamedApp(FIRESTORE_APP_NAME) || firestoreInitError) {
+    initializeFirebaseAdmin();
+  }
+  if (!firestoreAppInstance || firestoreInitError) {
+    const err = new Error('Firebase Firestore Admin SDK is not initialized.');
     err.statusCode = 503;
     throw err;
   }
-  return admin.auth(app);
+  return firestoreAppInstance;
 };
 
-const isFirebaseReady = () => Boolean(initializedApp && !initError && admin.apps.length > 0);
+const getAuth = () => admin.auth(getAuthApp());
+
+const getFirestore = () => admin.firestore(getFirestoreApp());
+
+const isAuthReady = () =>
+  Boolean(authAppInstance && !authInitError && findNamedApp(AUTH_APP_NAME));
+
+const isFirestoreReady = () =>
+  Boolean(firestoreAppInstance && !firestoreInitError && findNamedApp(FIRESTORE_APP_NAME));
+
+const isFirebaseReady = () => Boolean(isAuthReady() && isFirestoreReady());
 
 const resetFirebaseAdminForTests = () => {
-  initializedApp = null;
+  authAppInstance = null;
+  firestoreAppInstance = null;
+  authInitError = null;
+  firestoreInitError = null;
   initError = null;
-  initErrorDetails = null;
   lastDiagnostics = null;
 };
 
 module.exports = {
   admin,
+  AUTH_APP_NAME,
+  FIRESTORE_APP_NAME,
+  getAuthApp,
+  getFirestoreApp,
   getFirestore,
   getAuth,
+  isAuthReady,
+  isFirestoreReady,
   isFirebaseReady,
   initializeFirebaseAdmin,
   inspectCredentialFile,
