@@ -201,15 +201,50 @@ const buildEventPhotoLinkIndex = async (db) => {
   const byUrl = new Map();
   const eventTitleMap = new Map();
   let totalFirestorePhotos = 0;
+  let firestoreLinkAvailable = false;
 
   if (!db) {
-    return { byPublicId, byAssetId, byUrl, eventTitleMap, totalFirestorePhotos };
+    return {
+      byPublicId,
+      byAssetId,
+      byUrl,
+      eventTitleMap,
+      totalFirestorePhotos,
+      firestoreLinkAvailable,
+    };
   }
 
-  const [eventsSnap, photosSnap] = await Promise.all([
-    db.collection('events').get(),
-    db.collection('photos').get(),
-  ]);
+  let eventsSnap;
+  let photosSnap;
+  let timer;
+
+  try {
+    [eventsSnap, photosSnap] = await Promise.race([
+      Promise.all([db.collection('events').get(), db.collection('photos').get()]),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Firestore link index lookup timed out after 4s.')),
+          4000
+        );
+      }),
+    ]);
+    firestoreLinkAvailable = true;
+  } catch (err) {
+    console.warn(
+      '[CLOUDINARY_LIBRARY] Firestore link lookup unavailable, protecting event folder paths by default:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return {
+      byPublicId,
+      byAssetId,
+      byUrl,
+      eventTitleMap,
+      totalFirestorePhotos,
+      firestoreLinkAvailable: false,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   for (const evDoc of eventsSnap.docs) {
     const ev = evDoc.data() || {};
@@ -244,7 +279,14 @@ const buildEventPhotoLinkIndex = async (db) => {
     }
   }
 
-  return { byPublicId, byAssetId, byUrl, eventTitleMap, totalFirestorePhotos };
+  return {
+    byPublicId,
+    byAssetId,
+    byUrl,
+    eventTitleMap,
+    totalFirestorePhotos,
+    firestoreLinkAvailable,
+  };
 };
 
 const resolveAssetEventLink = (asset, linkIndex) => {
@@ -658,10 +700,33 @@ const formatAuditTimestamp = (value) => {
 const listCloudinaryAuditLogsService = async ({ db, limitCount = 30 }) => {
   const clampedLimit = Math.max(1, Math.min(100, Number(limitCount) || 30));
   const col = db.collection('cloudinaryAuditLogs');
-  const snap =
-    typeof col.orderBy === 'function'
-      ? await col.orderBy('deletedAt', 'desc').limit(clampedLimit).get()
-      : await col.get();
+  let timer;
+  let snap;
+
+  try {
+    const queryPromise =
+      typeof col.orderBy === 'function'
+        ? col.orderBy('deletedAt', 'desc').limit(clampedLimit).get()
+        : col.get();
+
+    snap = await Promise.race([
+      queryPromise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Audit log query timed out after 4s.')),
+          4000
+        );
+      }),
+    ]);
+  } catch (err) {
+    console.warn(
+      '[CLOUDINARY_LIBRARY] Audit log query unavailable:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return { items: [] };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   const items = snap.docs.slice(0, clampedLimit).map((docSnap) => {
     const d = docSnap.data() || {};

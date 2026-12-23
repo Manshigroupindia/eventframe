@@ -24,4 +24,5 @@ hosting-backend/*.json
 hosting-backend/credentials/
 *-firebase-adminsdk-*.json
 hosting-backend.zip
+hosting-backend-deploy.zip
 

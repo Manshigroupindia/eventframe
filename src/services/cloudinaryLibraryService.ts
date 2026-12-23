@@ -82,8 +82,15 @@ export interface CloudinaryAuditLogItem {
   deletedAt: string;
 }
 
-const getBackendBaseUrl = (): string =>
-  (import.meta.env.VITE_MATCHING_BACKEND_URL || '').trim().replace(/\/$/, '');
+const getBackendBaseUrl = (): string => {
+  const direct = (import.meta.env.VITE_MATCHING_BACKEND_URL || '').trim().replace(/\/$/, '');
+  if (direct) return direct;
+  const deleteEndpoint = (import.meta.env.VITE_CLOUDINARY_DELETE_ENDPOINT || '').trim();
+  if (deleteEndpoint) {
+    return deleteEndpoint.replace(/\/deleteCloudinaryPhoto\/?$/i, '').replace(/\/$/, '');
+  }
+  return '';
+};
 
 export const isCloudinaryLibraryBackendConfigured = (): boolean =>
   Boolean(getBackendBaseUrl());

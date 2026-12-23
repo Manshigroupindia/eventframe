@@ -100,7 +100,11 @@ const createCloudinaryRouter = ({
 
   router.get('/admin/cloudinary/audit-logs', requireAdminAuth, async (req, res, next) => {
     try {
-      const db = getDbFn();
+      const db = getOptionalDb(getDbFn);
+      if (!db) {
+        res.status(200).json({ items: [] });
+        return;
+      }
       const result = await listCloudinaryAuditLogsService({
         db,
         limitCount: req.query.limit,
